@@ -23,6 +23,9 @@ pub struct SsdpInfo {
     pub manufacturer: Option<String>,
     pub model_name: Option<String>,
     pub model_number: Option<String>,
+    /// e.g. "Samsung LFD DMR": Samsung's signage says it's an LFD here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_description: Option<String>,
     pub device_type: Option<String>,
     /// The device's permanent UPnP identifier, e.g. `uuid:4d696e69-…`. A
     /// router's tells its network apart from others with the same addresses.
@@ -173,6 +176,7 @@ fn parse_description(xml: &str) -> SsdpInfo {
         manufacturer: http::tag(xml, "manufacturer"),
         model_name: http::tag(xml, "modelName"),
         model_number: http::tag(xml, "modelNumber"),
+        model_description: http::tag(xml, "modelDescription"),
         device_type: http::tag(xml, "deviceType"),
         udn: http::tag(xml, "UDN"),
     }

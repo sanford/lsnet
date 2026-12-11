@@ -187,6 +187,11 @@ fn from_ssdp(d: &Device) -> Option<Why> {
         }
     });
     let lower_maker = maker.to_ascii_lowercase();
+    let description = s
+        .model_description
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let kind = if device_type.contains("internetgatewaydevice") || device_type.contains("wfadevice")
     {
         "Router"
@@ -197,6 +202,10 @@ fn from_ssdp(d: &Device) -> Option<Why> {
         "NAS"
     } else if lower_maker.contains("sonos") {
         "Speaker"
+    } else if is_signage(&description) {
+        // Before MediaRenderer: Samsung's signage (an e-paper EM32DX too)
+        // renders media like a TV but is described as an LFD.
+        "Digital signage"
     } else if device_type.contains("mediarenderer") {
         "TV / streamer"
     } else if device_type.contains("mediaserver") {
@@ -220,6 +229,15 @@ fn from_ssdp(d: &Device) -> Option<Why> {
         (None, m) => format!("UPnP device by {m}"),
     };
     Some(((kind, model), why))
+}
+
+/// A UPnP model description that says signage: Samsung calls its signage
+/// "LFD" (large format display), e.g. "Samsung LFD DMR".
+fn is_signage(description: &str) -> bool {
+    description
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "lfd")
+        || description.contains("signage")
 }
 
 /// What SNMP's makers mostly make. HP makes printers, switches and servers,
@@ -1409,5 +1427,27 @@ mod tests {
         d.ssdp = None;
         d.open_ports = vec![32400];
         assert!(type_disagrees(&d).is_empty());
+    }
+
+    #[test]
+    fn samsung_signage_is_not_a_tv() {
+        let mut d = device(&[], Some("Samsung"));
+        d.ssdp = Some(crate::ssdp::SsdpInfo {
+            manufacturer: Some("Samsung Electronics".into()),
+            model_name: Some("EM32DX".into()),
+            model_description: Some("Samsung LFD DMR".into()),
+            device_type: Some("urn:schemas-upnp-org:device:MediaRenderer:1".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            identify(&d),
+            Some(("Digital signage", Some("Samsung Electronics EM32DX".into())))
+        );
+        // A Samsung TV is still a TV
+        d.ssdp.as_mut().unwrap().model_description = Some("Samsung TV DMR".into());
+        assert_eq!(identify(&d).map(|(k, _)| k), Some("TV / streamer"));
+        // "lfd" only as a word
+        assert!(!is_signage("half-done"));
+        assert!(is_signage("samsung lfd dmr"));
     }
 }

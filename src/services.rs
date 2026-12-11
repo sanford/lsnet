@@ -218,6 +218,7 @@ pub fn port_name(port: u16) -> Option<&'static str> {
         993 => "IMAPS",
         995 => "POP3S",
         1433 => "SQL Server",
+        1515 => "Samsung MDC",
         1521 => "Oracle",
         1883 => "MQTT",
         3306 => "MySQL",
