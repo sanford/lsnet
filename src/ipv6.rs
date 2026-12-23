@@ -80,7 +80,11 @@ pub fn discover(adapter: &Adapter, wait: Duration) -> Neighbors {
 fn open() -> Option<UdpSocket> {
     use std::os::fd::FromRawFd;
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6) };
-    (fd >= 0).then(|| unsafe { UdpSocket::from_raw_fd(fd) })
+    let sock = (fd >= 0).then(|| unsafe { UdpSocket::from_raw_fd(fd) })?;
+    // Never waiting for good to send: see `ping::open`.
+    sock.set_write_timeout(Some(Duration::from_millis(20)))
+        .ok()?;
+    Some(sock)
 }
 
 #[cfg(windows)]

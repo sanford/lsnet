@@ -24,6 +24,12 @@ const ECHO_REQUEST: u8 = 8;
 const ECHO_REPLY: u8 = 0;
 /// What our echo requests carry, before the time each was sent.
 const MARK: &[u8; 8] = b"lsnet\0\0\0";
+/// Room for a /22's pings.
+#[cfg(unix)]
+const SEND_BUFFER: usize = 512 * 1024;
+/// The longest to wait to send one.
+#[cfg(unix)]
+const SEND_WAIT: Duration = Duration::from_millis(20);
 /// How many times `times` asks each device.
 const ROUNDS: u32 = 3;
 
@@ -39,7 +45,11 @@ pub fn sweep(targets: &[Ipv4Addr], wait: Duration) -> HashSet<Ipv4Addr> {
 
     // Two rounds, like the ARP sweep: Wi-Fi clients in power-save often miss the first.
     for round in 0..2u16 {
+        let end = Instant::now() + wait / 2;
         for (i, &ip) in targets.iter().filter(|ip| !alive.contains(*ip)).enumerate() {
+            if Instant::now() >= end {
+                break;
+            }
             let _ = sock.send_to(
                 &echo_request(id, round, 0),
                 SocketAddr::new(IpAddr::V4(ip), 0),
@@ -48,7 +58,6 @@ pub fn sweep(targets: &[Ipv4Addr], wait: Duration) -> HashSet<Ipv4Addr> {
                 thread::sleep(Duration::from_millis(2)); // don't overrun the send buffer
             }
         }
-        let end = Instant::now() + wait / 2;
         let mut buf = [0u8; 1500];
         while let Some(left) = end
             .checked_duration_since(Instant::now())
@@ -116,6 +125,9 @@ pub fn times(targets: &[Ipv4Addr], wait: Duration) -> HashMap<Ipv4Addr, Duration
         // The last round leaves half the wait for its answers.
         for round in 0..ROUNDS {
             for (i, &ip) in targets.iter().enumerate() {
+                if Instant::now() >= end {
+                    break;
+                }
                 let sent = clock.elapsed().as_nanos() as u64;
                 let _ = sock.send_to(
                     &echo_request(id, round as u16, sent),
@@ -174,7 +186,17 @@ pub fn times(targets: &[Ipv4Addr], wait: Duration) -> HashMap<Ipv4Addr, Duration
 fn open() -> Option<UdpSocket> {
     use std::os::fd::FromRawFd;
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
-    (fd >= 0).then(|| unsafe { UdpSocket::from_raw_fd(fd) })
+    if fd < 0 {
+        return None;
+    }
+    let sock = socket2::Socket::from(unsafe { UdpSocket::from_raw_fd(fd) });
+    // Pings to addresses nobody has wait in the send buffer while the system
+    // looks for them. Once it's full, a send waits for room, on macOS
+    // sometimes for good, and the scan with it. So: more room, and a ping
+    // that can't be sent soon is left out.
+    let _ = sock.set_send_buffer_size(SEND_BUFFER);
+    sock.set_write_timeout(Some(SEND_WAIT)).ok()?;
+    Some(sock.into())
 }
 
 /// Windows has no ICMP datagram sockets.
@@ -234,6 +256,16 @@ fn checksum(data: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A send that waits for good takes the whole scan with it.
+    #[test]
+    #[cfg(unix)]
+    fn never_waits_long_to_send() {
+        // None where there are no ICMP sockets for us, as on some Linuxes.
+        if let Some(sock) = open() {
+            assert_eq!(sock.write_timeout().unwrap(), Some(SEND_WAIT));
+        }
+    }
 
     #[test]
     fn request_checksum_verifies() {
