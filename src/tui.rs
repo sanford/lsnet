@@ -33,6 +33,9 @@ const WIDE: u16 = 80;
 const LABEL: usize = 13;
 const FLASH: Duration = Duration::from_secs(2);
 
+/// How often to look for news, and each frame of the ping animation.
+const TICK: Duration = Duration::from_millis(120);
+
 /// Every key, for the help screen.
 const KEYS: &[(&str, &str)] = &[
     ("↑ ↓  j k", "Move through the list or the details"),
@@ -249,8 +252,10 @@ impl App {
         app
     }
 
-    /// Take in whatever the scan has sent since last time.
-    fn receive(&mut self) -> Result<(), String> {
+    /// Take in whatever the scan has sent since last time. Returns whether
+    /// there was anything.
+    fn receive(&mut self) -> Result<bool, String> {
+        let mut news = false;
         while let Some(feed) = &self.feed {
             let update = match feed.updates.try_recv() {
                 Ok(u) => u,
@@ -258,9 +263,11 @@ impl App {
                 Err(TryRecvError::Disconnected) => {
                     self.feed = None;
                     self.status.clear();
+                    news = true;
                     break;
                 }
             };
+            news = true;
             match update {
                 Update::Status(s) => self.status = s,
                 Update::Scan(scan) => {
@@ -279,7 +286,7 @@ impl App {
                 }
             }
         }
-        Ok(())
+        Ok(news)
     }
 
     fn run(
@@ -287,34 +294,57 @@ impl App {
         terminal: &mut DefaultTerminal,
         start: &impl Fn() -> Feed,
     ) -> Result<(), String> {
+        // Something's changed since the last draw. Drawing only then keeps an
+        // idle lsnet from using the processor, or an SSH connection.
+        let mut stale = true;
         loop {
-            self.receive()?;
+            stale |= self.receive()?;
             if self
                 .flash
                 .as_ref()
                 .is_some_and(|(_, at)| at.elapsed() > FLASH)
             {
                 self.flash = None;
+                stale = true;
             }
             if let Some(palette) = self.follow.as_ref().and_then(Follow::changed) {
                 self.theme = Theme::terminal(Some(&palette));
+                stale = true;
             }
-            terminal
-                .draw(|f| {
-                    self.draw(f);
-                    self.theme.paint(f.buffer_mut());
-                })
-                .map_err(|e| e.to_string())?;
+            // The ping animation moves until there's something to show.
+            stale |= !self.has_results;
+            if std::mem::take(&mut stale) {
+                terminal
+                    .draw(|f| {
+                        self.draw(f);
+                        self.theme.paint(f.buffer_mut());
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
             // Wake up now and then for the scan's news, the ping animation
             // and a flashed message expiring.
-            if !event::poll(Duration::from_millis(120)).map_err(|e| e.to_string())? {
+            if !event::poll(TICK).map_err(|e| e.to_string())? {
                 continue;
             }
             let action = match event::read().map_err(|e| e.to_string())? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => self.key(emacs(key)),
+                // Only presses and the wheel do anything here.
+                Event::Mouse(m)
+                    if matches!(
+                        m.kind,
+                        MouseEventKind::Moved | MouseEventKind::Up(_) | MouseEventKind::Drag(_)
+                    ) =>
+                {
+                    continue;
+                }
                 Event::Mouse(m) => self.mouse(m),
+                Event::Resize(..) => {
+                    stale = true;
+                    continue;
+                }
                 _ => continue,
             };
+            stale = true;
             match action {
                 Action::Stay => {}
                 Action::Quit => return Ok(()),
@@ -1141,7 +1171,7 @@ impl App {
     /// The ping animation and what the scan is waiting for, until the first
     /// results arrive.
     fn draw_scanning(&self, f: &mut Frame) {
-        let frame = (self.started.elapsed().as_millis() / 120) as usize % PING.len();
+        let frame = (self.started.elapsed().as_millis() / TICK.as_millis()) as usize % PING.len();
         let lines = [
             format!("{}  Scanning the network…", PING[frame]),
             self.status.clone(),
