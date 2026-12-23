@@ -1,6 +1,6 @@
 # lsnet
 
-**See what's on your local network.** `lsnet` finds every device on your LAN and tells you what each one is (an Apple TV, a printer, a smart plug, a NAS) in about two seconds, with no configuration and no flags to learn.
+**See what's on your local network.** `lsnet` finds every device on your LAN and tells you what each one is (an Apple TV, a printer, a smart plug, a NAS) in about three seconds, with no configuration and no flags to learn.
 
 ![lsnet browsing its demo network: devices and their details, a filter, the services view and the theme picker](docs/demo.gif)
 
@@ -39,7 +39,7 @@ It's meant to answer the question "what is that?" faster and more simply than [n
 ## Features
 
 - **Zero config.** It detects your interface, subnet and gateway on its own.
-- **Fast.** Every discovery method runs concurrently, and a /24 takes about 2 seconds.
+- **Fast.** Every discovery method runs concurrently, and a /24 takes about 3 seconds.
 - **Identifies devices, not just addresses.** It combines what devices announce about themselves (Bonjour, UPnP, SNMP, Windows and Samba NetBIOS names), their naming conventions, web UI banners, open ports (including homelab staples like Proxmox, Plex and Home Assistant) and MAC vendors into a type and a model.
 - **Works without root.** On Linux and Windows you even get MAC addresses and vendors without it. On macOS, some come through anyway: Windows and Samba hosts report theirs over NetBIOS, and AirPlay speakers and Linux machines put theirs in their Bonjour names.
 - **macOS, Linux and Windows.**
@@ -211,42 +211,54 @@ To copy all the details, press `c`: it copies every line, including any scrolled
 
 ### The services view
 
-Press `2` in the browser, or start it with `lsnet -s`, to list services instead of devices: one row per server, sorted by address, with the device's details beside it as usual. The port is in bold, since it's what tells one row from the next.
+Press `2` in the browser, or start it with `lsnet -s`, to list services instead of devices: one row per server, sorted by address, with the device's details beside it as usual. The port is in bold, since it's what tells one row from the next. A web page's title follows its service, so `HTTPS` on port 8443 becomes `HTTPS · UniFi Network`.
 
 ```
 $ lsnet -s
  lsnet  1 Devices  2 Services
  19 devices on 192.168.1.0/24 (en0) in 2.0s · 1 address conflict · 1 self-assigned address · 1 off-subnet address
-┌ Services (24) ──────────────────────────────────────────────┐┌ diskstation.local ────────────────────────────────────────┐
-│  ADDRESS ▾          SERVICE        HOST                     ││ NAS · Synology DS920+                                     │
-│  192.168.1.1:53     DNS            Home Router              ││ Type from     UPnP Basic by Synology                      │
-│  192.168.1.1:80     HTTP           Home Router              ││ Name from     .local name                                 │
-│  192.168.1.1:443    HTTPS          Home Router              ││                                                           │
-│  192.168.1.8:80     HTTP           Brother HL-L2350DW series││ IP            192.168.1.14                                │
-│  192.168.1.8:443    HTTPS          Brother HL-L2350DW series││ IPv6          fe80::211:32ff:fe66:d871                    │
-│  192.168.1.8:9100   printing       Brother HL-L2350DW series││ MAC           00:11:32:66:d8:71                           │
-│  192.168.1.14:22    SSH            diskstation.local        ││ Vendor        Synology                                    │
-│  192.168.1.14:80    HTTP           diskstation.local        ││ Hostname      diskstation.lan                             │
-│  192.168.1.14:139   NetBIOS        diskstation.local        ││ Ping          0.41 ms                                     │
-│  192.168.1.14:443   HTTPS          diskstation.local        ││ First seen    1 Sep 2026                                  │
-│  192.168.1.14:445   SMB            diskstation.local        ││ Open ports    22 SSH · 80 HTTP · 139 NetBIOS · 443 HTTPS  │
-│  192.168.1.14:5001  HTTPS          diskstation.local        ││               · 445 SMB · 5001 HTTPS · 32400 Plex         │
-│› 192.168.1.14:32400 Plex           diskstation.local        ││                                                           │
-│  192.168.1.40:80    HTTP           ptz-cam-2.local          ││ Bonjour (mDNS)                                            │
-│  192.168.1.88:80    HTTP           kp115                    ││ Name          diskstation.local                           │
-│  192.168.1.130:22   SSH            raspberrypi.local        ││ adisk         diskstation                                 │
-│  192.168.1.130:1883 MQTT           raspberrypi.local        ││ smb           diskstation                                 │
-│  192.168.1.130:8123 Home Assistant raspberrypi.local        ││                                                           │
-│  192.168.1.150:22   SSH            pihole                   ││ UPnP                                                      │
-│  192.168.1.150:53   DNS            pihole                   ││ Name          diskstation (DS920+)                        │
-│  192.168.1.150:80   HTTP           pihole                   ││ Manufacturer  Synology                                    │
-│  192.168.1.196:22   SSH            Alex's MacBook Pro       ││ Model         DS920+                                      │
-│  192.168.1.201:3389 RDP            Intel                    ││ Device type   urn:schemas-upnp-org:device:Basic:1         │
-│  192.168.1.230:80   HTTP           Espressif                ││                                                           │
-│                                                             ││ Web (port 80)                                             │
-│                                                             ││ Title         diskstation - Synology DiskStation          │
-│                                                             ││ Server        nginx                                       │
-└─────────────────────────────────────────────────────────────┘└───────────────────────────────────────────────────────────┘
+┌ Services (24) ─────────────────────────────────────────────────────────┐┌ diskstation.local ─────────────────────────────┐
+│  ADDRESS ▾          SERVICE                   HOST                     ││ NAS · Synology DS920+                          │
+│  192.168.1.1:53     DNS                       Home Router              ││ Type from     UPnP Basic by Synology           │
+│  192.168.1.1:80     HTTP                      Home Router              ││ Name from     .local name                      │
+│  192.168.1.1:443    HTTPS                     Home Router              ││                                                │
+│  192.168.1.8:80     HTTP                      Brother HL-L2350DW series││ IP            192.168.1.14                     │
+│  192.168.1.8:443    HTTPS                     Brother HL-L2350DW series││ IPv6          fe80::211:32ff:fe66:d871         │
+│  192.168.1.8:9100   printing                  Brother HL-L2350DW series││ MAC           00:11:32:66:d8:71                │
+│  192.168.1.14:22    SSH                       diskstation.local        ││ Vendor        Synology                         │
+│  192.168.1.14:80    HTTP · diskstation - Syno diskstation.local        ││ Hostname      diskstation.lan                  │
+│  192.168.1.14:139   NetBIOS                   diskstation.local        ││ Ping          0.41 ms                          │
+│  192.168.1.14:443   HTTPS · Web Station       diskstation.local        ││ First seen    1 Sep 2026                       │
+│  192.168.1.14:445   SMB                       diskstation.local        ││ Open ports    22 SSH · 80 HTTP · 139 NetBIOS · │
+│  192.168.1.14:5001  HTTPS · diskstation - Syn diskstation.local        ││               443 HTTPS · 445 SMB · 5001 HTTPS │
+│› 192.168.1.14:32400 Plex                      diskstation.local        ││               · 32400 Plex                     │
+│  192.168.1.40:80    HTTP                      ptz-cam-2.local          ││                                                │
+│  192.168.1.88:80    HTTP                      kp115                    ││ Bonjour (mDNS)                                 │
+│  192.168.1.130:22   SSH                       raspberrypi.local        ││ Name          diskstation.local                │
+│  192.168.1.130:1883 MQTT                      raspberrypi.local        ││ adisk         diskstation                      │
+│  192.168.1.130:8123 Home Assistant            raspberrypi.local        ││ smb           diskstation                      │
+│  192.168.1.150:22   SSH                       pihole                   ││                                                │
+│  192.168.1.150:53   DNS                       pihole                   ││ UPnP                                           │
+│  192.168.1.150:80   HTTP · Pi-hole Admin Cons pihole                   ││ Name          diskstation (DS920+)             │
+│  192.168.1.196:22   SSH                       Alex's MacBook Pro       ││ Manufacturer  Synology                         │
+│  192.168.1.201:3389 RDP                       Intel                    ││ Model         DS920+                           │
+│  192.168.1.230:80   HTTP                      Espressif                ││ Device type   urn:schemas-upnp-org:device:     │
+│                                                                        ││               Basic:1                          │
+│                                                                        ││                                                │
+│                                                                        ││ Web (port 80)                                  │
+│                                                                        ││ Title         diskstation - Synology           │
+│                                                                        ││               DiskStation                      │
+│                                                                        ││ Server        nginx                            │
+│                                                                        ││                                                │
+│                                                                        ││ Web (other ports)                              │
+│                                                                        ││ 443           Web Station (nginx)              │
+│                                                                        ││ 5001          diskstation - Synology           │
+│                                                                        ││               DiskStation (nginx)              │
+│                                                                        ││                                                │
+│                                                                        ││ HTTPS certificates                             │
+│                                                                        ││ 443           synology · Synology Inc.         │
+│                                                                        ││ 5001          synology · Synology Inc.         │
+└────────────────────────────────────────────────────────────────────────┘└────────────────────────────────────────────────┘
  ↑↓ move  tab details  ⏎ copy address  c copy all  w open  / filter  s sort  r rescan  t theme  ? help  q quit
 ```
 
@@ -324,31 +336,31 @@ With `-s`, or after quitting the services view, the table lists services instead
 
 ```
 $ lsnet -s -l
- ADDRESS             SERVICE         HOST
- 192.168.1.1:53      DNS             Home Router
- 192.168.1.1:80      HTTP            Home Router
- 192.168.1.1:443     HTTPS           Home Router
- 192.168.1.8:80      HTTP            Brother HL-L2350DW series
- 192.168.1.8:443     HTTPS           Brother HL-L2350DW series
- 192.168.1.8:9100    printing        Brother HL-L2350DW series
- 192.168.1.14:22     SSH             diskstation.local
- 192.168.1.14:80     HTTP            diskstation.local
- 192.168.1.14:139    NetBIOS         diskstation.local
- 192.168.1.14:443    HTTPS           diskstation.local
- 192.168.1.14:445    SMB             diskstation.local
- 192.168.1.14:5001   HTTPS           diskstation.local
- 192.168.1.14:32400  Plex            diskstation.local
- 192.168.1.40:80     HTTP            ptz-cam-2.local
- 192.168.1.88:80     HTTP            kp115
- 192.168.1.130:22    SSH             raspberrypi.local
- 192.168.1.130:1883  MQTT            raspberrypi.local
- 192.168.1.130:8123  Home Assistant  raspberrypi.local
- 192.168.1.150:22    SSH             pihole
- 192.168.1.150:53    DNS             pihole
- 192.168.1.150:80    HTTP            pihole
- 192.168.1.196:22    SSH             Alex's MacBook Pro
- 192.168.1.201:3389  RDP             Intel
- 192.168.1.230:80    HTTP            Espressif
+ ADDRESS             SERVICE                            HOST
+ 192.168.1.1:53      DNS                                Home Router
+ 192.168.1.1:80      HTTP                               Home Router
+ 192.168.1.1:443     HTTPS                              Home Router
+ 192.168.1.8:80      HTTP                               Brother HL-L2350DW series
+ 192.168.1.8:443     HTTPS                              Brother HL-L2350DW series
+ 192.168.1.8:9100    printing                           Brother HL-L2350DW series
+ 192.168.1.14:22     SSH                                diskstation.local
+ 192.168.1.14:80     HTTP · diskstation - Synology D…   diskstation.local
+ 192.168.1.14:139    NetBIOS                            diskstation.local
+ 192.168.1.14:443    HTTPS · Web Station                diskstation.local
+ 192.168.1.14:445    SMB                                diskstation.local
+ 192.168.1.14:5001   HTTPS · diskstation - Synology D…  diskstation.local
+ 192.168.1.14:32400  Plex                               diskstation.local
+ 192.168.1.40:80     HTTP                               ptz-cam-2.local
+ 192.168.1.88:80     HTTP                               kp115
+ 192.168.1.130:22    SSH                                raspberrypi.local
+ 192.168.1.130:1883  MQTT                               raspberrypi.local
+ 192.168.1.130:8123  Home Assistant                     raspberrypi.local
+ 192.168.1.150:22    SSH                                pihole
+ 192.168.1.150:53    DNS                                pihole
+ 192.168.1.150:80    HTTP · Pi-hole Admin Console       pihole
+ 192.168.1.196:22    SSH                                Alex's MacBook Pro
+ 192.168.1.201:3389  RDP                                Intel
+ 192.168.1.230:80    HTTP                               Espressif
 
 19 devices on 192.168.1.0/24 (en0) in 2.0s
 since the last scan, 2 hours ago: 2 new, 1 moved, 1 renamed, 1 missing
@@ -389,7 +401,7 @@ By default, `lsnet` scans the network of the interface your internet traffic use
 | Your network | What `lsnet` scans |
 |---|---|
 | `/22` or smaller (up to 1,022 addresses, including every home `/24`) | The whole network |
-| Larger than `/22` (for example a `/16` on an office or campus network) | Only the `/24` around your own address, so the scan stays at about two seconds |
+| Larger than `/22` (for example a `/16` on an office or campus network) | Only the `/24` around your own address, so the scan stays at about three seconds |
 
 When it narrows a large network, `lsnet` says so under the results:
 
@@ -406,7 +418,7 @@ lsnet --net 192.168.1.128/25   # the upper half of your /24
 lsnet --net 192.168.20.0/24    # another subnet, such as a VLAN behind your router
 ```
 
-- **Size.** The largest network `--net` takes is a `/16`. Host bits are ignored, so `192.168.1.7/24` means `192.168.1.0/24`. Up to a `/22` takes about two seconds.
+- **Size.** The largest network `--net` takes is a `/16`. Host bits are ignored, so `192.168.1.7/24` means `192.168.1.0/24`. Up to a `/22` takes about three seconds.
 - **Your own network, or part of it.** Everything works as usual: ARP, Bonjour, UPnP, names and MAC addresses.
 - **Larger than a `/22`, on your own network.** Use `sudo` on macOS and Linux (or `setcap`, see [Running without sudo](#running-without-sudo)). `lsnet` then sweeps ARP first and probes only the devices that answer, so a `/16` takes about ten seconds. Without it, every address gets probed: a `/20` takes about five seconds and a `/16` about a minute and a half. On Linux, devices may also go missing, because the kernel tracks only about 1,000 addresses at once (`lsnet` says so under the results). Reverse DNS lookups wait until the devices are found, and Bonjour isn't asked about every address. On Windows, the ARP sweep is replaced by reading the ARP cache after the port probe.
 - **Another network through a router.** Bonjour, UPnP and ARP don't cross routers, so `lsnet` finds devices only by their open ports, and shows no MAC addresses and fewer names. It says so under the results. Devices behind a firewall that drops these probes won't show up.
@@ -427,7 +439,7 @@ Printed tables get a CHANGE column, and `--json` gets `changes` and `first_seen`
 
 Most home networks use the same addresses (`192.168.1.0/24`, router at `.1`), so a network is recognized by its router: the permanent identifier it announces over UPnP, which needs no `sudo`, its MAC address, or its `.local` name. When the router says none of those, the devices decide: two homes share almost no devices known by a MAC or a `.local` name. A device is recognized by its MAC, then its `.local` name, then its address, unless something says it's another device, like a different `.local` name. Phones' private MACs can change, so a different one alone doesn't count.
 
-Before calling a device missing, `lsnet` gives the address it was last seen at a second chance: another ping, port probe and Kasa query, alongside the scan's follow-up questions, which wake most Wi-Fi devices that dozed through the first round. A device that answers but says nothing about itself keeps the name and type it had, marked as remembered. Without `sudo`, devices that answer only ARP can't be found at all, so `lsnet` doesn't call them missing.
+Before calling a device missing, `lsnet` gives the address it was last seen at a second chance: another ping, port probe and Kasa query, alongside the scan's follow-up questions, which wake most Wi-Fi devices that dozed through the first round. A device that answers but says nothing about itself keeps the name and type it had, marked as remembered. So does the type of one that `lsnet` could only guess at this time, from its open ports or MAC vendor, when an earlier scan heard better from the device itself; the details show the guess too. That holds for 30 days since it was last heard, or one day for a device known only by its address. Without `sudo`, devices that answer only ARP can't be found at all, so `lsnet` doesn't call them missing.
 
 Only a scan of the network this machine is on is remembered. Scans with `--net` and `--demo` aren't.
 
@@ -441,7 +453,7 @@ The history is a JSON file, readable only by you:
 | macOS | `~/Library/Application Support/lsnet/history.json` |
 | Windows | `%LOCALAPPDATA%\lsnet\history.json` |
 
-It holds, for each network, its subnet and its router's address, MAC, UPnP identifier and `.local` name, and for each device its address, MAC, `.local` name, name, type and model, and when it was first and last seen. Devices not seen for a year are dropped, and so are networks not scanned for a year. It doesn't hold open ports, Bonjour records or anything else from the scan, and nothing leaves your machine. Run with `sudo`, `lsnet` uses your history rather than root's, and leaves the file owned by you.
+It holds, for each network, its subnet and its router's address, MAC, UPnP identifier and `.local` name, and for each device its address, MAC, `.local` name, name, type and model, how sure the type was and when it was last heard, and when the device was first and last seen. Devices not seen for a year are dropped, and so are networks not scanned for a year. It doesn't hold open ports, Bonjour records or anything else from the scan, and nothing leaves your machine. Run with `sudo`, `lsnet` uses your history rather than root's, and leaves the file owned by you.
 
 `--no-history` neither reads nor writes it. `lsnet --forget` lists what's in it and deletes it once you agree. Deleting the file by hand forgets everything too. Set `LSNET_HISTORY` to keep it somewhere else.
 
@@ -476,19 +488,23 @@ Most of this comes from listening to ARP, which needs raw access (`sudo` on macO
 |---|---|---|
 | **ARP sweep** | Every device that has an IP address, including ones with no open ports, plus its MAC address | yes (or `CAP_NET_RAW` on Linux); no on Windows |
 | **ARP cache** | MAC addresses the kernel learned during the scan, including devices the sweep missed | no on Linux and Windows; on macOS, root or a Developer ID–signed binary |
-| **TCP probe** | Live hosts, since even a refused connection proves a device is there. Every host that answers is then checked for common server and homelab ports (databases, Proxmox, Home Assistant, Plex, Jellyfin, RDP) | no |
+| **TCP probe** | Live hosts, since even a refused connection proves a device is there. Every host that answers is then checked for common server and homelab ports (databases, Proxmox, Home Assistant, Plex, Jellyfin, RDP). Ports that stay silent are tried again once the first rush is over, since that's when answers get lost | no |
 | **Ping** | Devices that ignore every TCP port but still answer ICMP echo (macOS; on Linux and Windows ARP already covers them). Then, everywhere, how long each device found takes to answer | no |
-| **mDNS / Bonjour** | Friendly names ("Living Room") and model identifiers from TXT records (`AppleTV14,1`, Chromecast `md=`, printer `ty=`, HomeKit categories), plus each device's primary `.local` name from a reverse lookup of its address | no |
+| **mDNS / Bonjour** | Friendly names ("Living Room") and model identifiers from TXT records (`AppleTV14,1`, Chromecast `md=`, printer `ty=`, HomeKit categories), plus each device's primary `.local` name from a reverse lookup of its address. Everyone is asked at once by multicast, then each device found is asked directly, since Wi-Fi loses a lot of multicast | no |
 | **SSDP / UPnP** | Manufacturer, model and name from each device's UPnP description, which is how routers, TVs and NASes usually identify themselves | no |
 | **Reverse DNS** | Hostnames from your router's DHCP leases | no |
-| **HTTP banner** | `Server` header and page `<title>` from web UIs | no |
+| **Web pages** | `Server` header and page `<title>` from web UIs, on port 80 and the other web ports, HTTPS ones included. These also name the services in the [services view](#the-services-view) | no |
+| **HTTPS certificates** | Who a device's certificate is made out to. Many devices sign their own, with their maker's name on it (`Synology Inc.`, `Blink`) | no |
+| **SSH greeting** | The line an SSH server greets everyone with, which often names the operating system (`OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`). `lsnet` hangs up without logging in | no |
 | **TP-Link Kasa** | The names plugs, switches and bulbs were given in the Kasa app, and their models, from a UDP broadcast | no |
 | **SNMP** | What printers, managed switches, UPSes and some NASes say of themselves: a description, a name, their maker, and a printer's model | no |
 | **IPv6 ping** | Each device's link-local IPv6 address, from one ping to all of them at once (macOS and Linux) | no |
 
 Bonjour also finds Dante audio and NDI video devices, and the name a Dante device was given in Dante Controller.
 
-Then it classifies each device using the most specific evidence available: what the device says about its own model (Bonjour, Kasa, UPnP, then SNMP), then naming conventions, then web banners, then advertised services, then open ports, then the MAC vendor. The vendor database comes from the IEEE registry and is built into the binary, so no network lookups are needed.
+Then it classifies each device using the most specific evidence available: what the device says about its own model (Bonjour, Kasa, UPnP, then SNMP), then naming conventions, then web pages and certificates, then advertised services, then open ports, then the MAC vendor. The vendor database comes from the IEEE registry and is built into the binary, so no network lookups are needed.
+
+Certificates aren't checked, since a device's own can't be: what one says is taken as what the device says of itself, like its Bonjour name. `lsnet` sends a device nothing but a request for its front page, and follows a redirect only to the same device.
 
 ### SNMP
 
@@ -548,7 +564,7 @@ In `--json`, each device includes:
 | `gateway`, `this_device` | Your router, and the machine running the scan |
 | `flags`, `other_macs`, `other_ips` | Address problems (see [Address problems](#address-problems)), the other MACs in an address conflict, and any addresses from other networks the device also uses |
 | `first_seen`, `changes` | When `lsnet` first saw the device on this network, in Unix seconds, and what changed since the last scan: `new`, `moved` (with `from`) or `renamed` (with `from`). See [What changed since last time](#what-changed-since-last-time) |
-| `mdns`, `ssdp`, `snmp`, `http` | The raw evidence: Bonjour services with their TXT records and ports, UPnP description fields, SNMP's description, name, object ID and first device, web banner |
+| `mdns`, `ssdp`, `snmp`, `http`, `pages`, `certs`, `ssh` | The raw evidence: Bonjour services with their TXT records and ports, UPnP description fields, SNMP's description, name, object ID and first device, the web page on port 80, those on other ports, the names on HTTPS certificates (both by port), and the SSH greeting |
 
 ## Limitations
 

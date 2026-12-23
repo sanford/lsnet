@@ -31,6 +31,9 @@ toml = "1.1.6"
 # The bundled themes' palettes. Pinned: new and single-maintainer, so updates
 # get read before they land.
 omarchy-themes = "=0.1.0"
+# To read devices' certificates, and the pages only served over HTTPS.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+x509-parser = "0.18.1"
 
 # Raw ARP needs packet capture: BPF on macOS, packet sockets on Linux. Windows
 # gets the same from its IP Helper API, so it needs neither these nor Npcap.
@@ -49,3 +52,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
 ] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }

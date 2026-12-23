@@ -113,6 +113,12 @@ pub struct Remembered {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How far to trust the type (see `classify::RULES`), and when a scan
+    /// last found it out. Missing from files before 0.16.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub type_rank: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_seen: Option<u64>,
     pub first_seen: u64,
     pub last_seen: u64,
     /// Found only by ARP: no open ports, no announcements. Without ARP (no
@@ -121,6 +127,26 @@ pub struct Remembered {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
 }
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// What a scan alone made of a device, where memory knew better.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guess {
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub from: Option<String>,
+    rank: u8,
+}
+
+/// How long a remembered type stands in for a weaker one that a scan came
+/// up with. A device can become something else (a Raspberry Pi with a new
+/// card), so not forever; and less for one known only by its address, which
+/// may be handed to another device.
+const TRUST_DEVICE: u64 = 30 * DAY;
+const TRUST_ADDRESS: u64 = DAY;
 
 /// What a scan says about which network it was.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -247,7 +273,10 @@ impl History {
                 (d.name, d.name_from) = (None, None);
             }
             if d.type_from.as_deref() == Some(REMEMBERED) {
-                (d.kind, d.model, d.type_from) = (None, None, None);
+                (d.kind, d.model, d.type_from, d.type_rank) = match d.guess.take() {
+                    Some(g) => (g.kind, g.model, g.from, g.rank),
+                    None => (None, None, None, 0),
+                };
             }
         }
         let Some(net) = self.find(id, devices).map(|i| &self.networks[i]) else {
@@ -281,7 +310,14 @@ impl History {
             if d.name.is_none() && was.name.is_some() {
                 (d.name, d.name_from) = (was.name.clone(), Some(REMEMBERED.into()));
             }
-            if d.kind.is_none() && was.kind.is_some() {
+            if was.knows_better(d, now) {
+                let guess = Guess {
+                    kind: d.kind.take(),
+                    model: d.model.take(),
+                    from: d.type_from.take(),
+                    rank: d.type_rank,
+                };
+                d.guess = guess.kind.is_some().then_some(guess);
                 (d.kind, d.model) = (was.kind.clone(), was.model.clone());
                 d.type_from = Some(REMEMBERED.into());
             }
@@ -358,6 +394,15 @@ impl History {
                         (was.name, was.name_from) = (d.name.clone(), d.name_from.clone());
                     }
                     if let Some(d) = kind.filter(|d| d.kind.is_some()) {
+                        // Weaker evidence for the same thing doesn't undo
+                        // the stronger.
+                        let same = was.kind == d.kind && was.model == d.model;
+                        was.type_rank = if same {
+                            was.type_rank.max(d.type_rank)
+                        } else {
+                            d.type_rank
+                        };
+                        was.type_seen = Some(now);
                         (was.kind, was.model) = (d.kind.clone(), d.model.clone());
                     }
                     was.last_seen = now;
@@ -372,6 +417,8 @@ impl History {
                         name_from: name.and_then(|d| d.name_from.clone()),
                         kind: kind.and_then(|d| d.kind.clone()),
                         model: kind.and_then(|d| d.model.clone()),
+                        type_rank: kind.map_or(0, |d| d.type_rank),
+                        type_seen: kind.and_then(|d| d.kind.as_ref()).map(|_| now),
                         first_seen: now,
                         last_seen: now,
                         quiet: quiet(d),
@@ -442,6 +489,25 @@ impl Remembered {
         d.last_seen = Some(self.last_seen);
         d.changes = vec![Change::Missing];
         d
+    }
+
+    /// Whether what's remembered about the type beats what this scan found:
+    /// anything beats nothing, and what a device once said of itself beats
+    /// a guess from its open ports or MAC vendor, for a while.
+    fn knows_better(&self, d: &Device, now: u64) -> bool {
+        if self.kind.is_none() || d.kind.is_none() {
+            return self.kind.is_some();
+        }
+        let trust = if same_identity(self, d) {
+            TRUST_DEVICE
+        } else {
+            TRUST_ADDRESS
+        };
+        let differs = (&self.kind, &self.model) != (&d.kind, &d.model);
+        let recent = self
+            .type_seen
+            .is_some_and(|seen| now.saturating_sub(seen) < trust);
+        self.type_rank > d.type_rank && recent && differs
     }
 
     /// Nothing about `d` says it's a different device: no other
@@ -881,6 +947,63 @@ mod tests {
             h.networks[0].devices[0].name_from.as_deref(),
             Some("AirPlay")
         );
+    }
+
+    #[test]
+    fn memory_beats_a_weaker_guess() {
+        const MAC: &str = "24:0a:c4:11:22:33";
+        let said = |mac, kind: &str, model: &str, rank| {
+            let mut d = device(50, mac, None);
+            (d.kind, d.model) = (Some(kind.into()), Some(model.into()));
+            (d.type_from, d.type_rank) = (Some(format!("rank {rank}")), rank);
+            d
+        };
+        let seen = |h: &History, d: &Device, now| {
+            let mut now_devices = vec![d.clone()];
+            h.annotate(&mut now_devices, &id(), now, true);
+            // Twice, as the browser does while it listens.
+            h.annotate(&mut now_devices, &id(), now, true);
+            now_devices.remove(0)
+        };
+        let mut h = after(&[said(Some(MAC), "Smart light", "Nanoleaf", 4)]);
+        let vendor = said(Some(MAC), "IoT device", "Espressif", 1);
+        let d = seen(&h, &vendor, NOW);
+        assert_eq!(d.kind.as_deref(), Some("Smart light"));
+        assert_eq!(d.type_from.as_deref(), Some(REMEMBERED));
+        let guess = d.guess.as_ref().unwrap();
+        assert_eq!(guess.kind.as_deref(), Some("IoT device"));
+
+        // Memory's own answer isn't news, so it runs out if nothing backs it.
+        h.record(&[d], &id(), NOW);
+        assert_eq!(h.networks[0].devices[0].type_seen, Some(THEN));
+        let d = seen(&h, &vendor, THEN + 31 * DAY);
+        assert_eq!(d.kind.as_deref(), Some("IoT device"));
+
+        // It gives way to evidence as good, or to another device.
+        let d = seen(&h, &said(Some(MAC), "Sensor", "Other", 4), NOW);
+        assert_eq!(d.kind.as_deref(), Some("Sensor"));
+        let other = said(Some("b8:27:eb:11:22:33"), "Computer", "Raspberry", 1);
+        assert_eq!(seen(&h, &other, NOW).kind.as_deref(), Some("Computer"));
+
+        // Known only by its address, for a day.
+        let h = after(&[said(None, "Smart light", "Nanoleaf", 4)]);
+        let guess = said(None, "SSH device", "", 1);
+        let kind = |now| seen(&h, &guess, now).kind.unwrap();
+        assert_eq!(kind(NOW), "Smart light");
+        assert_eq!(kind(THEN + 2 * DAY), "SSH device");
+    }
+
+    #[test]
+    fn weaker_evidence_for_the_same_type_keeps_its_rank() {
+        let d = |rank| {
+            let mut d = device(50, None, None);
+            (d.kind, d.type_rank) = (Some("Speaker".into()), rank);
+            d
+        };
+        let mut h = after(&[d(4)]);
+        h.record(&[d(2)], &id(), NOW);
+        let was = &h.networks[0].devices[0];
+        assert_eq!((was.type_rank, was.type_seen), (4, Some(NOW)));
     }
 
     #[test]

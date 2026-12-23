@@ -1,7 +1,7 @@
 //! SSDP / UPnP discovery. Routers, TVs, media players and NASes answer an
 //! M-SEARCH with the URL of an XML description that names their maker and model.
 
-use crate::http;
+use crate::{http, udp};
 use ipnetwork::Ipv4Network;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,10 +42,10 @@ pub async fn discover(
     wait: Duration,
     fetch_grace: Duration,
 ) -> HashMap<Ipv4Addr, SsdpInfo> {
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return HashMap::new();
     };
-    let _ = sock.send_to(SEARCH.as_bytes(), SSDP).await;
+    udp::send(&sock, SEARCH.as_bytes(), SSDP).await;
     let start = Instant::now();
     collect(
         &sock,
@@ -72,13 +72,11 @@ pub async fn query(
     if targets.is_empty() {
         return HashMap::new();
     }
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return HashMap::new();
     };
     for &ip in targets {
-        let _ = sock
-            .send_to(unicast_search(ip).as_bytes(), (ip, 1900))
-            .await;
+        udp::send(&sock, unicast_search(ip).as_bytes(), (ip, 1900)).await;
     }
     let end = Instant::now() + wait;
     collect(&sock, net, own_ips, end, None, end).await
@@ -135,7 +133,7 @@ async fn collect(
             Ok(_) => {}
             Err(_) if resend_at.is_some() => {
                 resend_at = None;
-                let _ = sock.send_to(SEARCH.as_bytes(), SSDP).await;
+                udp::send(sock, SEARCH.as_bytes(), SSDP).await;
             }
             Err(_) => break,
         }

@@ -212,7 +212,7 @@ fn keep_listening(
         scan::follow_up(
             &ctx,
             &mut found,
-            &HashSet::new(),
+            &HashMap::new(),
             &mut names,
             look_up,
             &quiet,

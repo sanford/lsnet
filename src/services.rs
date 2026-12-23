@@ -21,9 +21,27 @@ pub struct Service {
     pub ip: Ipv4Addr,
     pub port: u16,
     pub name: Option<&'static str>,
+    /// The title of its web page, if that says more than `name`.
+    pub title: Option<String>,
 }
 
 impl Service {
+    /// What to call it: "HTTPS · UniFi Network", "Home Assistant".
+    pub fn label(&self) -> Option<String> {
+        const ROOM: usize = 24;
+        let title = self
+            .title
+            .as_deref()
+            .map(|t| match t.char_indices().nth(ROOM) {
+                Some((end, _)) => format!("{}…", t[..end].trim_end()),
+                None => t.to_string(),
+            });
+        match (self.name, title) {
+            (Some(name), Some(title)) => Some(format!("{name} · {title}")),
+            (name, title) => title.or(name.map(String::from)),
+        }
+    }
+
     pub fn address(&self) -> String {
         format!("{}:{}", self.ip, self.port)
     }
@@ -55,6 +73,8 @@ pub struct Json {
     ip: Ipv4Addr,
     port: u16,
     service: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     host: Option<String>,
 }
 
@@ -66,6 +86,7 @@ impl Json {
             ip: s.ip,
             port: s.port,
             service: s.name,
+            title: s.title.clone(),
             host,
         }
     }
@@ -83,6 +104,8 @@ pub fn list(devices: &[Device]) -> Vec<Service> {
         {
             let name = match admin.iter().find(|(p, _)| *p == port) {
                 Some(&(_, name)) => Some(name),
+                // It has a page, so a page it is.
+                None if AMBIGUOUS.contains(&port) && title(d, port).is_some() => Some("HTTP"),
                 None if AMBIGUOUS.contains(&port) => continue,
                 None => port_name(port),
             };
@@ -107,8 +130,20 @@ pub fn list(devices: &[Device]) -> Vec<Service> {
             ip,
             port,
             name,
+            title: title(&devices[device], port)
+                .filter(|t| !name.is_some_and(|n| n.eq_ignore_ascii_case(t)))
+                .map(String::from),
         })
         .collect()
+}
+
+/// The title of `d`'s web page on `port`.
+fn title(d: &Device, port: u16) -> Option<&str> {
+    let page = match port {
+        80 => d.http.as_ref(),
+        _ => d.pages.get(&port),
+    };
+    page?.title.as_deref()
 }
 
 /// Where some makers' NAS keep their admin page, in order of preference,
@@ -255,6 +290,7 @@ mod tests {
                 ip: Ipv4Addr::new(192, 168, 1, 14),
                 port,
                 name,
+                title: None,
             };
             s.url()
         };
@@ -281,6 +317,31 @@ mod tests {
         assert_eq!(url(22, Some("SSH")), None);
         assert_eq!(url(445, Some("SMB")), None);
         assert_eq!(url(12345, None), None);
+    }
+
+    #[test]
+    fn pages_name_their_services() {
+        let mut d = Device::new(Ipv4Addr::new(192, 168, 1, 14));
+        d.open_ports = vec![22, 5000, 8123, 8443, 9999];
+        let page = |title: &str| crate::http::Banner {
+            title: Some(title.into()),
+            server: None,
+        };
+        d.pages.insert(5000, page("Frigate"));
+        d.pages.insert(8123, page("Home Assistant"));
+        d.pages.insert(8443, page("UniFi Network"));
+        let list = list(&[d]);
+        let labels: Vec<_> = list.iter().map(|s| (s.port, s.label().unwrap())).collect();
+        assert_eq!(
+            labels,
+            [
+                (22, "SSH".to_string()),
+                (5000, "HTTP · Frigate".into()),
+                (8123, "Home Assistant".into()),
+                (8443, "HTTPS · UniFi Network".into()),
+            ]
+        );
+        assert_eq!(list[1].url().as_deref(), Some("http://192.168.1.14:5000/"));
     }
 
     #[test]

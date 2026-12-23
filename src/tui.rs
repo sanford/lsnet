@@ -834,7 +834,8 @@ impl App {
                     let s = &self.services[i];
                     matches(
                         &self.scan.devices[s.device],
-                        format!("\n{}\n{}", s.address(), s.name.unwrap_or("")).to_lowercase(),
+                        format!("\n{}\n{}", s.address(), s.label().unwrap_or_default())
+                            .to_lowercase(),
                     )
                 })
                 .collect()
@@ -1147,7 +1148,12 @@ impl App {
                     &third,
                     &mut s.iter().map(|s| list_name(&devices[s.device]).width()),
                 ),
-                widest(&second, &mut s.iter().map(|s| s.name.map_or(0, str::len))),
+                widest(
+                    &second,
+                    &mut s
+                        .iter()
+                        .map(|s| s.label().map_or(0, |l| Span::raw(l).width())),
+                ),
             )
         } else {
             (
@@ -1216,7 +1222,13 @@ impl App {
     }
 
     fn draw_services(&mut self, f: &mut Frame, area: Rect) {
-        let (address_width, _, service_width) = self.column_widths();
+        let (address_width, host_width, service_width) = self.column_widths();
+        // Hosts come first when there isn't room for both: a page's title
+        // can be cut short. The borders, marker and gaps take 6.
+        let named = self.services.iter().filter_map(|s| s.name);
+        let least = named.map(str::len).max().unwrap_or(0).max(8) as u16;
+        let room = area.width.saturating_sub(6 + address_width + host_width);
+        let service_width = service_width.min(room.max(least));
         let rows = self.visible.iter().map(|&i| {
             let s = &self.services[i];
             Row::new([
@@ -1226,7 +1238,10 @@ impl App {
                     Span::raw(":").green().dim(),
                     Span::raw(s.port.to_string()).green().bold(),
                 ])),
-                Cell::from(s.name.map_or_else(|| Span::raw("·").dark_gray(), Span::raw)),
+                Cell::from(
+                    s.label()
+                        .map_or_else(|| Span::raw("·").dark_gray(), Span::raw),
+                ),
                 Cell::from(list_name(&self.scan.devices[s.device])),
             ])
         });
@@ -1750,6 +1765,12 @@ fn details(d: &Device, cols: u16) -> Vec<Item> {
     if let Some(from) = &d.type_from {
         evidence(&mut out, "Type from", from);
     }
+    // What memory was preferred to.
+    if let Some(guess) = &d.guess {
+        let kind = guess.kind.as_deref().unwrap_or("nothing");
+        let from = guess.from.as_deref().unwrap_or("");
+        evidence(&mut out, "This time", &format!("{kind}, from {from}"));
+    }
     for other in &d.type_disagrees {
         evidence(&mut out, "Disagrees", other);
     }
@@ -1889,6 +1910,35 @@ fn details(d: &Device, cols: u16) -> Vec<Item> {
         section(&mut out, "Web (port 80)");
         field(&mut out, "Title", h.title.clone());
         field(&mut out, "Server", h.server.clone());
+    }
+    if !d.pages.is_empty() {
+        section(&mut out, "Web (other ports)");
+        for (port, page) in &d.pages {
+            let text = match (&page.title, &page.server) {
+                (Some(title), Some(server)) => format!("{title} ({server})"),
+                (title, server) => title.clone().or(server.clone()).unwrap_or_default(),
+            };
+            let label = Span::styled(port.to_string(), Style::new().fg(Color::Blue));
+            row(&mut out, label, &text, Style::new());
+        }
+    }
+    if !d.certs.is_empty() {
+        section(&mut out, "HTTPS certificates");
+        for (port, cert) in &d.certs {
+            let said = [&cert.common_name, &cert.organization]
+                .into_iter()
+                .flatten()
+                .chain(&cert.names)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let label = Span::styled(port.to_string(), Style::new().fg(Color::Blue));
+            row(&mut out, label, &said, Style::new());
+        }
+    }
+    if let Some(greeting) = &d.ssh {
+        section(&mut out, "SSH");
+        field(&mut out, "Greeting", Some(greeting.clone()));
     }
     out
 }

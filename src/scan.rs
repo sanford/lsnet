@@ -9,7 +9,7 @@ use crate::arp;
 use crate::history::NetworkId;
 use crate::iface::{self, Iface};
 use crate::mdns::{self, MdnsInfo};
-use crate::{Args, Device, Scan, finish, http, ipv6, kasa, netbios, ping, probe, snmp, ssdp};
+use crate::{Args, Device, Scan, finish, ipv6, kasa, netbios, pages, ping, probe, snmp, ssdp};
 use pnet_base::MacAddr;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
@@ -389,10 +389,12 @@ pub fn run(args: &Args, report: Report, recheck: &[Ipv4Addr]) -> Result<(Scan, C
     for &ip in &pinged {
         host(&mut hosts, ip);
     }
-    // Hosts the TCP probe didn't reach get their ports checked in phase 2.
-    let port_scanned: HashSet<Ipv4Addr> = open_ports.keys().copied().collect();
+    // Phase 2 checks the ports that said nothing again, and every port of
+    // the hosts the TCP probe didn't reach.
+    let mut silent = HashMap::new();
     for (ip, ports) in open_ports {
-        host(&mut hosts, ip).open_ports = ports;
+        host(&mut hosts, ip).open_ports = ports.open;
+        silent.insert(ip, ports.silent);
     }
     let mut mdns_strays = Vec::new();
     for (ip, info) in mdns {
@@ -445,7 +447,7 @@ pub fn run(args: &Args, report: Report, recheck: &[Ipv4Addr]) -> Result<(Scan, C
         follow_up(
             &ctx,
             &mut devices,
-            &port_scanned,
+            &silent,
             &mut names,
             !args.no_dns && !small,
             &tracker,
@@ -495,29 +497,45 @@ pub fn run(args: &Args, report: Report, recheck: &[Ipv4Addr]) -> Result<(Scan, C
     Ok((ctx.snapshot(devices), ctx))
 }
 
-/// Phase 2, for `devices`: ports for hosts found some way other than the
-/// port probe (`port_scanned`), then web banners for everything serving
-/// HTTP. Alongside, every device is asked for its NetBIOS name and what
-/// SNMP says of it, and those that stayed quiet to the UPnP and Kasa
-/// broadcasts are asked directly, and each is pinged, to time it. With `look_up`, their names are looked
-/// up too. Then each is finished.
+/// How long phase 2 waits for Bonjour, with the questions sent twice.
+const DIRECT_WAIT: Duration = Duration::from_millis(1200);
+
+/// How long phase 2 waits for a web page, a certificate or a greeting. Small
+/// Wi-Fi devices answer in milliseconds on a quiet network, and take most of
+/// a second just after the sweep, with the air full of the system asking for
+/// addresses nobody has. Few ports take all of it.
+const PAGE_WAIT: Duration = Duration::from_millis(1300);
+
+/// Phase 2, for `devices`: the ports that were `silent` the first time, or
+/// all of them for hosts found some way other than the port probe (not in
+/// `silent`), and what the open ones say: web pages, certificates and SSH
+/// greetings. Alongside, every device is asked directly for its Bonjour
+/// records, its NetBIOS name and what SNMP says of it, and those that
+/// stayed quiet to the UPnP and Kasa broadcasts are asked those directly
+/// too, and each is pinged, to time it. With `look_up`, their names are
+/// looked up as well. Then each is finished.
 /// Strays are outside this network, so nothing here routes to them.
 pub fn follow_up(
     ctx: &Context,
     devices: &mut [Device],
-    port_scanned: &HashSet<Ipv4Addr>,
+    silent: &HashMap<Ipv4Addr, Vec<u16>>,
     names: &mut HashMap<Ipv4Addr, String>,
     look_up: bool,
     tracker: &Tracker,
 ) {
     let (ifc, grace) = (&ctx.ifc, ctx.grace);
     // This machine too: its ports answer at its own address like anyone's.
-    let asked: Vec<(Ipv4Addr, bool)> = devices
+    let asked: Vec<_> = devices
         .iter()
         .filter(|d| !d.stray())
-        .filter_map(|d| {
-            let needs_ports = !port_scanned.contains(&d.ip);
-            (needs_ports || d.open_ports.contains(&80)).then_some((d.ip, needs_ports))
+        .map(|d| {
+            let unsure = match silent.get(&d.ip) {
+                Some(silent) => silent.clone(),
+                None => probe::all_ports(&ctx.ports),
+            };
+            let advertised = d.mdns.as_ref().map(|m| m.ports.clone());
+            let advertised = advertised.unwrap_or_default();
+            (d.ip, d.open_ports.clone(), unsure, advertised)
         })
         .collect();
     let others = |missing: fn(&Device) -> bool| -> Vec<Ipv4Addr> {
@@ -547,6 +565,7 @@ pub fn follow_up(
     let mut phase_two = vec![
         "ports",
         "web pages",
+        "Bonjour",
         "NetBIOS",
         "SNMP",
         "UPnP",
@@ -559,74 +578,89 @@ pub fn follow_up(
     tracker.checks.store(0, Ordering::Relaxed);
     tracker.waiting(&phase_two);
     let wait = ctx.wait;
-    let (followed, netbios, snmp, late_ssdp, late_kasa, late_names, pings) = thread::scope(|s| {
-        let late_names = s.spawn(|| tracked(tracker, "reverse DNS", || hostnames(late, wait)));
-        let pings = s.spawn(|| tracked(tracker, "ping", || ping::times(&netbios_targets, grace)));
-        let (followed, netbios, snmp, ssdp, kasa) = ctx.rt.block_on(async {
-            let followed = async {
-                let mut set = JoinSet::new();
-                for (ip, needs_ports) in asked {
-                    let extra = ctx.ports.clone();
-                    set.spawn(async move {
-                        let extra = &extra[..];
-                        let (ports, web_wait) = if needs_ports {
-                            (
-                                Some(probe::all_ports(ip, extra, probe::AWAKE_WAIT).await),
-                                grace - probe::AWAKE_WAIT,
-                            )
-                        } else {
-                            (None, grace)
-                        };
-                        let web = ports.as_ref().is_none_or(|p| p.contains(&80));
-                        let banner = if web {
-                            http::banner(ip, 80, web_wait).await
-                        } else {
-                            None
-                        };
-                        (ip, ports, banner)
-                    });
-                }
-                let mut out = HashMap::new();
-                while let Some(joined) = set.join_next().await {
-                    if let Ok((ip, ports, banner)) = joined {
-                        out.insert(ip, (ports, banner));
+    let (mut followed, mut bonjour, netbios, snmp, late_ssdp, late_kasa, late_names, pings) =
+        thread::scope(|s| {
+            let late_names = s.spawn(|| tracked(tracker, "reverse DNS", || hostnames(late, wait)));
+            let pings =
+                s.spawn(|| tracked(tracker, "ping", || ping::times(&netbios_targets, grace)));
+            let (followed, bonjour, netbios, snmp, ssdp, kasa) = ctx.rt.block_on(async {
+                let followed = async {
+                    let mut set = JoinSet::new();
+                    for (ip, open, unsure, advertised) in asked {
+                        set.spawn(async move {
+                            // What's already known to be open can say its piece
+                            // while the rest are checked.
+                            let recheck = probe::recheck(ip, unsure, |port| async move {
+                                let nothing = BTreeMap::new();
+                                (port, pages::ask(ip, &[port], &nothing, PAGE_WAIT).await)
+                            });
+                            let (mut said, more) = tokio::join!(
+                                pages::ask(ip, &open, &advertised, PAGE_WAIT),
+                                recheck
+                            );
+                            let mut late = Vec::new();
+                            for (port, more) in more {
+                                late.push(port);
+                                said.extend(more);
+                            }
+                            (ip, late, said)
+                        });
                     }
-                }
-                tracker.done("ports");
-                tracker.done("web pages");
-                out
-            };
-            tokio::join!(
-                followed,
-                finished(
-                    tracker,
-                    "NetBIOS",
-                    netbios::query(ifc.ip, &netbios_targets, grace)
-                ),
-                finished(tracker, "SNMP", snmp::query(ifc.ip, &snmp_targets, grace)),
-                finished(
-                    tracker,
-                    "UPnP",
-                    ssdp::query(ifc.ip, ifc.net, &ifc.own_ips, &ssdp_targets, grace)
-                ),
-                finished(
-                    tracker,
-                    "Kasa",
-                    kasa::query(ifc.ip, ifc.net, &kasa_targets, grace)
-                ),
+                    let mut out = HashMap::new();
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((ip, late, said)) = joined {
+                            out.insert(ip, (late, said));
+                        }
+                    }
+                    tracker.done("ports");
+                    tracker.done("web pages");
+                    out
+                };
+                let (followed, bonjour, netbios, snmp, ssdp, kasa) = tokio::join!(
+                    followed,
+                    finished(
+                        tracker,
+                        "Bonjour",
+                        mdns::query(ifc.ip, &netbios_targets, DIRECT_WAIT)
+                    ),
+                    finished(
+                        tracker,
+                        "NetBIOS",
+                        netbios::query(ifc.ip, &netbios_targets, grace)
+                    ),
+                    finished(tracker, "SNMP", snmp::query(ifc.ip, &snmp_targets, grace)),
+                    finished(
+                        tracker,
+                        "UPnP",
+                        ssdp::query(ifc.ip, ifc.net, &ifc.own_ips, &ssdp_targets, grace)
+                    ),
+                    finished(
+                        tracker,
+                        "Kasa",
+                        kasa::query(ifc.ip, ifc.net, &kasa_targets, grace)
+                    ),
+                );
+                (followed, bonjour, netbios, snmp, ssdp, kasa)
+            });
+            let late_names = late_names.join().expect("dns thread");
+            let pings = pings.join().expect("ping thread");
+            (
+                followed, bonjour, netbios, snmp, ssdp, kasa, late_names, pings,
             )
         });
-        let late_names = late_names.join().expect("dns thread");
-        let pings = pings.join().expect("ping thread");
-        (followed, netbios, snmp, ssdp, kasa, late_names, pings)
-    });
     names.extend(late_names);
     for d in devices {
-        if let Some((ports, banner)) = followed.get(&d.ip) {
-            if let Some(p) = ports {
-                d.open_ports = p.clone();
-            }
-            d.http = banner.clone();
+        if let Some((late, said)) = followed.remove(&d.ip) {
+            d.open_ports.extend(late);
+            d.open_ports.sort_unstable();
+            d.open_ports.dedup();
+            d.pages = said.pages;
+            d.http = d.pages.remove(&80);
+            d.certs = said.certs;
+            d.ssh = said.ssh;
+        }
+        if let Some(info) = bonjour.remove(&d.ip) {
+            mdns::merge(&mut d.mdns, info);
         }
         if d.ssdp.is_none() {
             d.ssdp = late_ssdp.get(&d.ip).cloned();
@@ -687,7 +721,7 @@ fn second_chance(ctx: &Context, ips: &[Ipv4Addr]) -> Vec<Device> {
         host(&mut woke, ip);
     }
     for (ip, ports) in open {
-        host(&mut woke, ip).open_ports = ports;
+        host(&mut woke, ip).open_ports = ports.open;
     }
     for (ip, info) in kasa {
         host(&mut woke, ip).kasa = Some(info);

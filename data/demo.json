@@ -116,6 +116,12 @@
       "description": "Brother NC-8900w, Firmware Ver.1.20 (17.11.21),MID 8C5-K4M",
       "object_id": "1.3.6.1.4.1.2435.2.3.9.1",
       "device": "Brother HL-L2350DW series"
+    },
+    "certs": {
+      "443": {
+        "common_name": "BRW001BA9D2E1F0",
+        "organization": "Brother Industries, Ltd."
+      }
     }
   },
   {
@@ -166,6 +172,26 @@
     "http": {
       "server": "nginx",
       "title": "diskstation - Synology DiskStation"
+    },
+    "pages": {
+      "443": {
+        "server": "nginx",
+        "title": "Web Station"
+      },
+      "5001": {
+        "server": "nginx",
+        "title": "diskstation - Synology DiskStation"
+      }
+    },
+    "certs": {
+      "443": {
+        "common_name": "synology",
+        "organization": "Synology Inc."
+      },
+      "5001": {
+        "common_name": "synology",
+        "organization": "Synology Inc."
+      }
     }
   },
   {
@@ -429,7 +455,14 @@
         "workstation": 9
       },
       "mac": "b8:27:eb:5a:11:c4"
-    }
+    },
+    "pages": {
+      "8123": {
+        "server": null,
+        "title": "Home Assistant"
+      }
+    },
+    "ssh": "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3"
   },
   {
     "ip": "192.168.1.150",
@@ -453,7 +486,8 @@
     "http": {
       "server": "lighttpd/1.4.59",
       "title": "Pi-hole Admin Console"
-    }
+    },
+    "ssh": "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3"
   },
   {
     "ip": "192.168.1.196",

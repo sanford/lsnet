@@ -3,11 +3,11 @@
 //! their MAC address, which is often the only way to get one without ARP
 //! (unprivileged on macOS, say).
 
+use crate::udp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
-use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
 
 const PORT: u16 = 137;
@@ -30,13 +30,13 @@ pub async fn query(
     if targets.is_empty() {
         return found;
     }
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return found;
     };
     let deadline = Instant::now() + wait;
     let request = node_status_request(0x4c53);
     for &ip in targets {
-        let _ = sock.send_to(&request, (ip, PORT)).await;
+        udp::send(&sock, &request, (ip, PORT)).await;
     }
     let wanted: HashSet<Ipv4Addr> = targets.iter().copied().collect();
     let mut buf = vec![0u8; 1500];

@@ -12,6 +12,7 @@ mod mdns;
 mod netbios;
 mod omarchy;
 mod oui;
+mod pages;
 mod palettes;
 mod ping;
 mod platform;
@@ -22,8 +23,11 @@ mod scan;
 mod services;
 mod snmp;
 mod ssdp;
+mod ssh;
 mod theme;
+mod tls;
 mod tui;
+mod udp;
 
 use clap::Parser;
 use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table, presets};
@@ -35,6 +39,7 @@ use pnet_base::MacAddr;
 use serde::{Deserialize, Serialize};
 use snmp::SnmpInfo;
 use ssdp::SsdpInfo;
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -137,6 +142,12 @@ pub struct Device {
     /// The evidence that decided the type, e.g. "port 8006 open (Proxmox)".
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     type_from: Option<String>,
+    /// How far to trust `type_from`: see `classify::RULES`.
+    #[serde(skip)]
+    type_rank: u8,
+    /// What this scan alone made of it, where memory knew better.
+    #[serde(skip)]
+    guess: Option<history::Guess>,
     /// The other types its own descriptions give it, when they disagree.
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     type_disagrees: Vec<String>,
@@ -194,6 +205,15 @@ pub struct Device {
     snmp: Option<SnmpInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     http: Option<http::Banner>,
+    /// The web pages on its other ports.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pages: BTreeMap<u16, http::Banner>,
+    /// The certificates its HTTPS ports show.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    certs: BTreeMap<u16, tls::Cert>,
+    /// What its SSH server greets everyone with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh: Option<String>,
 }
 
 impl Device {
@@ -205,6 +225,8 @@ impl Device {
             kind: None,
             model: None,
             type_from: None,
+            type_rank: 0,
+            guess: None,
             type_disagrees: Vec::new(),
             names_differ: Vec::new(),
             vendor: None,
@@ -229,6 +251,9 @@ impl Device {
             netbios: None,
             snmp: None,
             http: None,
+            pages: BTreeMap::new(),
+            certs: BTreeMap::new(),
+            ssh: None,
         }
     }
 
@@ -676,7 +701,7 @@ fn services_table(devices: &[Device], style: Style) -> String {
             };
             vec![
                 Field::new(Some(&s.address())).fg(Color::Green),
-                Field::new(s.name),
+                Field::new(s.label().as_deref()),
                 host,
             ]
         })

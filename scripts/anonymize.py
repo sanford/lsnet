@@ -18,6 +18,9 @@ What changes:
   everywhere else too, so `Sams-MacBook-Pro.local` follows.
 - Hostnames from your router lose their domain: `nas.example.com` becomes
   `nas.lan`.
+- Names on HTTPS certificates lose their owner's part (`smith.synology.me`
+  becomes `alex.synology.me`, `nas.smith.com` becomes `nas.example.com`), and
+  long serial numbers there become zeros.
 - Anything else you name with --replace OLD=NEW, ignoring case.
 
 Each change is made everywhere at once, so a device still comes out as the
@@ -41,6 +44,18 @@ IPV6_LINK_LOCAL = re.compile(r"(?i)(?<![0-9a-f:])fe80:[0-9a-f:]+(?![0-9a-f:])")
 RAOP_MAC = re.compile(r"(?i)^([0-9a-f]{12})@")
 POSSESSIVE = re.compile(r"\b([A-Z][a-z]+)(['’])s\b")
 STAND_IN = "Alex"
+# In certificates: a MAC without its colons, or a serial number.
+SERIAL = re.compile(r"(?i)(?<![0-9a-z])(?=[0-9a-f]*[0-9])[0-9a-f]{10,}(?![0-9a-z])")
+LOCAL_DOMAINS = {"local", "lan", "home", "internal", "localdomain", "arpa", "box"}
+# Where the label before is the owner's, and these say what the device is.
+SHARED_DOMAINS = {
+    "duckdns.org",
+    "myqnapcloud.com",
+    "plex.direct",
+    "quickconnect.to",
+    "synology.me",
+    "ts.net",
+}
 
 
 class Anonymizer:
@@ -120,6 +135,24 @@ class Anonymizer:
             first = host.split(".", 1)[0]
             self.replace.setdefault(host, f"{first}.lan")
 
+    def learn_certificates(self, devices):
+        """Certificates name domains and serial numbers."""
+        for d in devices:
+            for cert in (d.get("certs") or {}).values():
+                for name in [cert.get("common_name") or "", *cert.get("names", [])]:
+                    for serial in SERIAL.findall(name):
+                        self.replace.setdefault(serial, "0" * len(serial))
+                    labels = name.removeprefix("*.").split(".")
+                    if len(labels) < 2 or labels[-1] in LOCAL_DOMAINS:
+                        continue
+                    if ".".join(labels[-2:]) in SHARED_DOMAINS:
+                        if len(labels) > 2:
+                            old = ".".join(labels[-3:])
+                            new = ".".join([STAND_IN.lower(), *labels[-2:]])
+                            self.replace.setdefault(old, new)
+                    elif not IPV4.fullmatch(name):
+                        self.replace.setdefault(".".join(labels[-2:]), "example.com")
+
     def text(self, s):
         for old, new in sorted(self.replace.items(), key=lambda kv: -len(kv[0])):
             s = replace_ignoring_case(s, old, new)
@@ -177,6 +210,12 @@ def names(devices):
             value = (d.get(source) or {}).get(key)
             if value:
                 out.add(value)
+        for page in (d.get("pages") or {}).values():
+            if page.get("title"):
+                out.add(page["title"])
+        for cert in (d.get("certs") or {}).values():
+            out.update(filter(None, [cert.get("common_name"), cert.get("organization")]))
+            out.update(cert.get("names", []))
     return sorted(out, key=str.lower)
 
 
@@ -227,6 +266,7 @@ def main():
     anon = Anonymizer(replace)
     anon.learn_owners(devices)
     anon.learn_domains(devices)
+    anon.learn_certificates(devices)
     devices = anon.walk(devices)
 
     json.dump(devices, sys.stdout, indent=2, ensure_ascii=False)

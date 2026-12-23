@@ -6,22 +6,28 @@
 
 use crate::Device;
 use crate::services::port_name;
+use crate::ssh;
 
 pub fn classify(d: &mut Device) {
     (d.name, d.name_from) = name_and_source(d).unzip();
     d.names_differ = names_differ(d);
     d.type_disagrees = type_disagrees(d);
-    let ((kind, model), why) = match identify_why(d) {
-        Some(((k, m), why)) => ((Some(k.to_string()), m), Some(why)),
+    let (((kind, model), why), rank) = match identify_why(d) {
+        Some((((k, m), why), rank)) => (((Some(k.to_string()), m), Some(why)), rank),
         None if d.gateway => (
-            (Some("Router".into()), None),
-            Some("it's the default gateway".into()),
+            (
+                (Some("Router".into()), None),
+                Some("it's the default gateway".into()),
+            ),
+            GUESS,
         ),
-        None => ((None, None), None),
+        None => (((None, None), None), 0),
     };
     d.kind = kind;
     d.model = model;
     d.type_from = why;
+    d.type_rank = rank;
+    d.guess = None;
 }
 
 type Id = (&'static str, Option<String>);
@@ -31,26 +37,48 @@ type Why = (Id, String);
 
 #[cfg(test)]
 fn identify(d: &Device) -> Option<Id> {
-    identify_why(d).map(|(id, _)| id)
+    identify_why(d).map(|((id, _), _)| id)
 }
 
-/// Every rule, most specific first.
-const RULES: &[fn(&Device) -> Option<Why>] = &[
-    from_mdns,
-    from_kasa,
-    from_ssdp,
-    from_snmp,
-    from_names,
-    from_http,
-    from_services,
-    from_ports,
-    from_brand_names,
-    from_vendor,
-    from_generic_ports,
+/// How far a rule's word goes. A device doesn't get to say everything in
+/// every scan, and history keeps what it said before over anything that
+/// ranks lower now (see `history::annotate`). History files hold these, so
+/// they keep their values.
+///
+/// What it says its model is.
+const SAID: u8 = 4;
+/// What its names, pages and services say it is.
+const NAMED: u8 = 3;
+/// Which ports are open, each of them one kind of device's.
+const PORTS: u8 = 2;
+/// Who made its network chip, or that there's an SSH server.
+const GUESS: u8 = 1;
+
+type Rule = fn(&Device) -> Option<Why>;
+
+/// Every rule, most specific first, and its rank.
+const RULES: &[(Rule, u8)] = &[
+    (from_mdns, SAID),
+    (from_kasa, SAID),
+    (from_ssdp, SAID),
+    (from_snmp, SAID),
+    (from_names, NAMED),
+    (from_http, NAMED),
+    (from_certs, NAMED),
+    (from_services, NAMED),
+    (from_app_pages, NAMED),
+    (from_ports, PORTS),
+    (from_ssh, PORTS),
+    (from_brand_names, GUESS),
+    (from_vendor, GUESS),
+    (from_generic_ports, GUESS),
 ];
 
-fn identify_why(d: &Device) -> Option<Why> {
-    RULES.iter().find_map(|rule| rule(d))
+/// The first rule with an answer, and its rank.
+fn identify_why(d: &Device) -> Option<(Why, u8)> {
+    RULES
+        .iter()
+        .find_map(|&(rule, rank)| Some((rule(d)?, rank)))
 }
 
 /// What a device says about its own model, one protocol at a time. These
@@ -498,37 +526,184 @@ fn xiaomi(name: &str) -> Option<Id> {
     Some((kind, Some(format!("{maker} {brand}.{category}.{variant}"))))
 }
 
+/// Words in a web page's title that say what the whole device is.
+const TITLE_RULES: &[(&str, &str, &str)] = &[
+    ("axeos", "Bitcoin miner", "Bitaxe"),
+    ("umbrel", "Home server", "Umbrel"),
+    ("synology", "NAS", "Synology"),
+    ("diskstation", "NAS", "Synology"),
+    ("ugreen", "NAS", "UGREEN"),
+    ("ugos", "NAS", "UGREEN"),
+    ("truenas", "NAS", "TrueNAS"),
+    ("proxmox", "Server", "Proxmox VE"),
+    ("glkvm", "KVM", "GL.iNet"),
+    ("jetkvm", "KVM", "JetKVM"),
+    ("pikvm", "KVM", "PiKVM"),
+    ("pfsense", "Router", "pfSense"),
+    ("opnsense", "Router", "OPNsense"),
+    ("openwrt", "Router", "OpenWrt"),
+];
+
+/// Words that name an app. On its front page (port 80 or 443) that's what
+/// the device is for. On another port, a NAS may be running it on the side.
+const APP_TITLE_RULES: &[(&str, &str, &str)] = &[
+    ("home assistant", "Home automation", "Home Assistant"),
+    ("pi-hole", "DNS server", "Pi-hole"),
+    ("adguard home", "DNS server", "AdGuard Home"),
+    // The controller, which runs on anything. UniFi's own consoles say so on
+    // their front page.
+    ("unifi network", "Server", "UniFi Network"),
+    ("octoprint", "3D printer", "OctoPrint"),
+    ("jellyfin", "Media server", "Jellyfin"),
+];
+
+/// Every title it has, and where: its front page's first.
+fn titles(d: &Device) -> Vec<(u16, &str)> {
+    let front = d.http.iter().map(|b| (80, b));
+    let secure = d.pages.get(&443).map(|b| (443, b));
+    let rest = d.pages.iter().map(|(p, b)| (*p, b));
+    front
+        .chain(secure)
+        .chain(rest.filter(|(p, _)| *p != 443))
+        .filter_map(|(port, b)| Some((port, b.title.as_deref()?)))
+        .collect()
+}
+
+fn is_front(port: u16) -> bool {
+    matches!(port, 80 | 443)
+}
+
+fn title_said(title: &str, port: u16) -> String {
+    match port {
+        80 => format!("web page title \"{title}\""),
+        _ => format!("web page title \"{title}\" on port {port}"),
+    }
+}
+
+/// The first of `rules` that one of `titles` matches.
+fn by_title(titles: &[(u16, &str)], rules: &[(&str, &'static str, &str)]) -> Option<Why> {
+    rules.iter().find_map(|&(word, kind, model)| {
+        titles
+            .iter()
+            .find(|(_, t)| t.to_ascii_lowercase().contains(word))
+            .map(|&(port, t)| ((kind, Some(model.to_string())), title_said(t, port)))
+    })
+}
+
 fn from_http(d: &Device) -> Option<Why> {
-    let h = d.http.as_ref()?;
-    let server = h.server.as_deref().unwrap_or("").to_ascii_lowercase();
-    if server.starts_with("ship") {
+    let server = d.http.as_ref().and_then(|h| h.server.as_deref());
+    if let Some(server) = server.filter(|s| s.to_ascii_lowercase().starts_with("ship")) {
         return Some((
             ("Smart plug", Some("TP-Link Kasa".into())),
-            format!("web server \"{}\"", h.server.as_deref().unwrap_or("")),
+            format!("web server \"{server}\""),
         ));
     }
-    let title = h.title.as_deref().unwrap_or("").to_ascii_lowercase();
-    let has = |needle: &str| title.contains(needle);
-    let id: Id = if has("axeos") {
-        ("Bitcoin miner", Some("Bitaxe".into()))
-    } else if has("nerd") && has("dashboard") {
-        ("Bitcoin miner", Some("NerdQAxe".into()))
-    } else if has("umbrel") {
-        ("Home server", Some("Umbrel".into()))
-    } else if has("synology") || has("diskstation") {
-        ("NAS", Some("Synology".into()))
-    } else if has("home assistant") {
-        ("Home automation", Some("Home Assistant".into()))
-    } else if has("pi-hole") {
-        ("DNS server", Some("Pi-hole".into()))
-    } else if has("unifi") {
-        ("Network gear", Some("UniFi".into()))
-    } else {
-        return None;
+    let all = titles(d);
+    let (front, _): (Vec<_>, Vec<_>) = all.iter().partition(|(p, _)| is_front(*p));
+    let miner = front.iter().find(|(_, t)| {
+        let t = t.to_ascii_lowercase();
+        t.contains("nerd") && t.contains("dashboard")
+    });
+    if let Some(&(port, title)) = miner {
+        return Some((
+            ("Bitcoin miner", Some("NerdQAxe".into())),
+            title_said(title, port),
+        ));
+    }
+    by_title(&all, TITLE_RULES)
+        .or_else(|| by_title(&front, APP_TITLE_RULES))
+        .or_else(|| by_title(&front, &[("unifi", "Network gear", "UniFi")]))
+}
+
+/// An app's page on a port of its own. Below the services it advertises, so
+/// a NAS with Home Assistant on it is still a NAS.
+fn from_app_pages(d: &Device) -> Option<Why> {
+    by_title(&titles(d), APP_TITLE_RULES)
+}
+
+/// Who a certificate is made out to: words in its organization, then in its
+/// names, that say what the device is. Makers' own names are only looked for
+/// in the organization, since anyone can call a computer "brother".
+const CERT_MAKERS: &[(&str, &str, &str)] = &[
+    ("synology", "NAS", "Synology"),
+    ("ugreen", "NAS", "UGREEN"),
+    ("qnap", "NAS", "QNAP"),
+    ("brother", "Printer", "Brother"),
+    ("canon", "Printer", "Canon"),
+    ("seiko epson", "Printer", "Epson"),
+    ("lexmark", "Printer", "Lexmark"),
+    ("kyocera", "Printer", "Kyocera"),
+    ("blink", "Camera", "Blink"),
+    ("philips hue", "Smart home hub", "Philips Hue"),
+    ("ubiquiti", "Network gear", "Ubiquiti"),
+    ("vmware", "Server", "VMware ESXi"),
+    ("pve cluster", "Server", "Proxmox VE"),
+    ("proxmox", "Server", "Proxmox VE"),
+    ("pfsense", "Router", "pfSense"),
+    ("opnsense", "Router", "OPNsense"),
+];
+const CERT_NAMES: &[(&str, &str, &str)] = &[
+    ("synology", "NAS", "Synology"),
+    ("diskstation", "NAS", "Synology"),
+    ("quickconnect.to", "NAS", "Synology"),
+    ("ugreen", "NAS", "UGREEN"),
+    ("ugnas", "NAS", "UGREEN"),
+    ("myqnapcloud", "NAS", "QNAP"),
+    ("umbrel", "Home server", "Umbrel"),
+    ("glkvm", "KVM", "GL.iNet"),
+    ("fritz.box", "Router", "FRITZ!Box"),
+    ("pfsense", "Router", "pfSense"),
+    ("opnsense", "Router", "OPNsense"),
+];
+
+fn from_certs(d: &Device) -> Option<Why> {
+    let find = |rules: &[(&str, &'static str, &str)], port: u16, text: &str| {
+        let lower = text.to_ascii_lowercase();
+        // "Blinkered Ltd" isn't Blink.
+        let words = |word: &str| {
+            lower
+                .match_indices(word)
+                .any(|(at, _)| !lower[at + word.len()..].starts_with(|c: char| c.is_alphabetic()))
+        };
+        rules
+            .iter()
+            .find(|(word, _, _)| words(word))
+            .map(|&(_, kind, model)| {
+                (
+                    (kind, Some(model.to_string())),
+                    format!("certificate for \"{text}\" on port {port}"),
+                )
+            })
+    };
+    let makers = d
+        .certs
+        .iter()
+        .find_map(|(&port, c)| find(CERT_MAKERS, port, c.organization.as_deref()?));
+    makers.or_else(|| {
+        d.certs.iter().find_map(|(&port, c)| {
+            c.common_name
+                .iter()
+                .chain(&c.names)
+                .find_map(|name| find(CERT_NAMES, port, name))
+        })
+    })
+}
+
+/// SSH greetings that name a product. The rest name an operating system,
+/// which `from_generic_ports` adds to what it says.
+fn from_ssh(d: &Device) -> Option<Why> {
+    let greeting = d.ssh.as_deref()?;
+    let system = ssh::system(greeting)?;
+    let (kind, model) = match system {
+        "MikroTik" | "Cisco" => ("Network gear", system),
+        "HP iLO" => ("Server", system),
+        "Windows" => ("Computer", "Windows PC"),
+        "Raspberry Pi OS" => ("Computer", "Raspberry Pi"),
+        _ => return None,
     };
     Some((
-        id,
-        format!("web page title \"{}\"", h.title.as_deref().unwrap_or("")),
+        (kind, Some(model.into())),
+        format!("SSH greeting \"{greeting}\""),
     ))
 }
 
@@ -637,7 +812,14 @@ fn from_ports(d: &Device) -> Option<Why> {
 /// labeled for what's known rather than guessing a kind of device.
 fn from_generic_ports(d: &Device) -> Option<Why> {
     let has = |p: u16| d.open_ports.contains(&p);
-    let found = |p: u16, kind: &'static str| Some(((kind, None), port_open(p)));
+    let system = d.ssh.as_deref().and_then(ssh::system);
+    let found = |p: u16, kind: &'static str| {
+        let why = match system {
+            Some(system) => format!("{}, and SSH says {system}", port_open(p)),
+            None => port_open(p),
+        };
+        Some(((kind, system.map(String::from)), why))
+    };
     // Databases, message brokers and mail: something is running as a server.
     if let Some(p) = [
         1433, 1521, 1883, 3306, 5432, 5672, 6379, 27017, 25, 110, 143, 993, 995,
@@ -1005,6 +1187,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pages_certificates_and_greetings() {
+        let page = |title: &str| crate::http::Banner {
+            title: Some(title.into()),
+            server: None,
+        };
+        let id = |d: &Device| {
+            let ((kind, model), why) = identify_why(d).unwrap().0;
+            (kind, model.unwrap_or_default(), why)
+        };
+        // An app on a port of its own doesn't make a NAS anything else.
+        let mut d = device(&[8443], None);
+        d.pages.insert(8443, page("UniFi Network"));
+        assert_eq!(
+            id(&d),
+            (
+                "Server",
+                "UniFi Network".into(),
+                "web page title \"UniFi Network\" on port 8443".into()
+            )
+        );
+        let mut m = crate::mdns::MdnsInfo::default();
+        m.services.insert("adisk".into(), "x".into());
+        d.mdns = Some(m);
+        assert_eq!(id(&d).0, "NAS");
+        // On its front page, that's what it is.
+        d.pages.insert(443, page("Home Assistant"));
+        assert_eq!(id(&d).0, "Home automation");
+
+        let cert = |organization: Option<&str>, name: &str| {
+            let mut d = device(&[443], None);
+            let cert = crate::tls::Cert {
+                common_name: Some(name.into()),
+                organization: organization.map(String::from),
+                names: vec!["localhost".into()],
+            };
+            d.certs.insert(443, cert);
+            identify(&d).map(|(kind, model)| (kind, model.unwrap()))
+        };
+        let is = |kind, model: &str| Some((kind, model.to_string()));
+        assert_eq!(cert(Some("Blink"), "x"), is("Camera", "Blink"));
+        assert_eq!(cert(Some("Blinkered Ltd"), "x"), None);
+        assert_eq!(cert(None, "alex.synology.me"), is("NAS", "Synology"));
+        assert_eq!(cert(None, "glkvm"), is("KVM", "GL.iNet"));
+        // Anyone can call a computer this. Only Brother is Brother.
+        assert_eq!(cert(None, "brother.lan"), None);
+
+        let greets = |ports: &[u16], greeting: &str| {
+            let mut d = device(ports, None);
+            d.ssh = Some(greeting.into());
+            let (kind, model, _) = id(&d);
+            (kind, model)
+        };
+        assert_eq!(
+            greets(&[22], "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"),
+            ("SSH device", "Ubuntu".into())
+        );
+        assert_eq!(
+            greets(&[22, 5432], "SSH-2.0-OpenSSH_9.2p1 Debian-2"),
+            ("Server", "Debian".into())
+        );
+        assert_eq!(
+            greets(&[22], "SSH-2.0-ROSSSH"),
+            ("Network gear", "MikroTik".into())
+        );
+        assert_eq!(greets(&[22], "SSH-2.0-OpenSSH_9.9").1, "");
+    }
+
+    #[test]
     fn apple_models() {
         assert_eq!(
             apple_model("AppleTV14,1").1.as_deref(),
@@ -1133,7 +1383,7 @@ mod tests {
 
     #[test]
     fn says_why() {
-        let why = |d: &Device| identify_why(d).map(|(_, why)| why);
+        let why = |d: &Device| identify_why(d).map(|((_, why), _)| why);
         assert_eq!(
             why(&device(&[22, 8006], None)).as_deref(),
             Some("port 8006 open (Proxmox)")
@@ -1169,7 +1419,7 @@ mod tests {
         };
         let dante = id(&["netaudio-cmc"], None);
         assert_eq!(
-            identify_why(&dante),
+            identify_why(&dante).map(|(why, _)| why),
             Some((
                 ("Audio device", Some("Dante".into())),
                 "advertises netaudio-cmc over Bonjour".into()
@@ -1245,7 +1495,7 @@ mod tests {
             Some("Brother HL-L2350DW series"),
         );
         assert_eq!(
-            identify_why(&d),
+            identify_why(&d).map(|(why, _)| why),
             Some((
                 ("Printer", Some("Brother HL-L2350DW series".into())),
                 "SNMP reports model Brother HL-L2350DW series".into()
@@ -1275,7 +1525,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            identify_why(&d),
+            identify_why(&d).map(|(why, _)| why),
             Some((
                 ("UPS / PDU", Some("APC".into())),
                 "SNMP object ID is APC's".into()

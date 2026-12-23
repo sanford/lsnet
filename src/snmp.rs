@@ -7,11 +7,11 @@
 //! community "public": the read-only default nearly everywhere it's on.
 //! Devices set up with another community, or SNMPv3 alone, stay silent.
 
+use crate::udp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
-use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
 
 const PORT: u16 = 161;
@@ -111,7 +111,7 @@ pub async fn query(
     if targets.is_empty() {
         return found;
     }
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return found;
     };
     let deadline = Instant::now() + wait;
@@ -120,8 +120,8 @@ pub async fn query(
     let system = get_request(1, &[SYS_DESCR, SYS_OBJECT_ID, SYS_NAME]);
     let device = get_request(2, &[HR_DEVICE_DESCR]);
     for &ip in targets {
-        let _ = sock.send_to(&system, (ip, PORT)).await;
-        let _ = sock.send_to(&device, (ip, PORT)).await;
+        udp::send(&sock, &system, (ip, PORT)).await;
+        udp::send(&sock, &device, (ip, PORT)).await;
     }
     let wanted: HashSet<Ipv4Addr> = targets.iter().copied().collect();
     let mut buf = vec![0u8; 1500];

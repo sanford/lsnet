@@ -8,6 +8,7 @@
 //! Some access points don't pass broadcasts on to Wi-Fi clients, so hosts
 //! that stay quiet are asked again directly (`query`).
 
+use crate::udp;
 use ipnetwork::Ipv4Network;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -43,14 +44,14 @@ pub async fn discover(
     net: Ipv4Network,
     wait: Duration,
 ) -> HashMap<Ipv4Addr, KasaInfo> {
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return HashMap::new();
     };
     if sock.set_broadcast(true).is_err() {
         return HashMap::new();
     }
     let query = xor_encrypt(QUERY.as_bytes());
-    let _ = sock.send_to(&query, (net.broadcast(), PORT)).await;
+    udp::send(&sock, &query, (net.broadcast(), PORT)).await;
     let start = Instant::now();
     collect(&sock, net, start + wait, Some(start + wait / 3)).await
 }
@@ -66,12 +67,12 @@ pub async fn query(
     if targets.is_empty() {
         return HashMap::new();
     }
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return HashMap::new();
     };
     let query = xor_encrypt(QUERY.as_bytes());
     for &ip in targets {
-        let _ = sock.send_to(&query, (ip, PORT)).await;
+        udp::send(&sock, &query, (ip, PORT)).await;
     }
     collect(&sock, net, Instant::now() + wait, None).await
 }
@@ -98,7 +99,7 @@ async fn collect(
             Err(_) if rebroadcast_at.is_some() => {
                 rebroadcast_at = None;
                 let query = xor_encrypt(QUERY.as_bytes());
-                let _ = sock.send_to(&query, (net.broadcast(), PORT)).await;
+                udp::send(sock, &query, (net.broadcast(), PORT)).await;
             }
             Err(_) => break,
         }

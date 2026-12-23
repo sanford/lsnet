@@ -11,7 +11,11 @@
 //! (`20.1.168.192.in-addr.arpa`). That finds a device's primary `.local`
 //! name even when it never advertises it: Home Assistant, for one, announces
 //! its service under a random hex host but answers to `homeassistant.local`.
+//!
+//! Then each device found is asked again at its own address (`query`), since
+//! multicast often goes missing.
 
+use crate::udp;
 use serde::{Deserialize, Serialize};
 use simple_dns::rdata::RData;
 use simple_dns::{CLASS, Name, Packet, QCLASS, Question, TYPE};
@@ -145,7 +149,7 @@ pub async fn discover(
     targets: &[Ipv4Addr],
     wait: Duration,
 ) -> HashMap<Ipv4Addr, MdnsInfo> {
-    let Ok(sock) = UdpSocket::bind((local_ip, 0)).await else {
+    let Some(sock) = udp::bind(local_ip).await else {
         return HashMap::new();
     };
     let deadline = Instant::now() + wait;
@@ -190,7 +194,101 @@ pub async fn discover(
     resolve(rec)
 }
 
+/// Ask each of `targets` directly, at its own address: the same questions,
+/// and then about whatever other types it says it has. Multicast isn't
+/// acknowledged, so over Wi-Fi a good share of it is lost, and some access
+/// points don't pass it on; what's sent to one device is retried until it
+/// arrives. Collects answers for `wait`.
+pub async fn query(
+    local_ip: Ipv4Addr,
+    targets: &[Ipv4Addr],
+    wait: Duration,
+) -> HashMap<Ipv4Addr, MdnsInfo> {
+    if targets.is_empty() {
+        return HashMap::new();
+    }
+    let Some(sock) = udp::bind(local_ip).await else {
+        return HashMap::new();
+    };
+    query_at(&sock, targets, MDNS.1, wait).await
+}
+
+/// `query`, on `port`.
+async fn query_at(
+    sock: &UdpSocket,
+    targets: &[Ipv4Addr],
+    port: u16,
+    wait: Duration,
+) -> HashMap<Ipv4Addr, MdnsInfo> {
+    let start = Instant::now();
+    let (resend_at, deadline) = (start + wait / 3, start + wait);
+    let questions = |ip: Ipv4Addr| -> Vec<String> {
+        std::iter::once(reverse_name(ip))
+            .chain([META.to_string()])
+            .chain(SERVICE_TYPES.iter().map(|t| t.to_string()))
+            .collect()
+    };
+    // All at once would be a burst like the one that loses answers.
+    let gap = (wait / 6 / targets.len() as u32).min(Duration::from_millis(5));
+    for &ip in targets {
+        send_queries_to(sock, &questions(ip), (ip, port)).await;
+        tokio::time::sleep(gap).await;
+    }
+    // Kept apart, so that each is only asked about types of its own.
+    let mut heard: HashMap<Ipv4Addr, Records> = HashMap::new();
+    let mut asked: HashSet<(Ipv4Addr, String)> = HashSet::new();
+    let mut resent = false;
+    let mut buf = vec![0u8; 9000];
+    loop {
+        let until = if resent { deadline } else { resend_at };
+        match timeout_at(until, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, std::net::SocketAddr::V4(src)))) if targets.contains(src.ip()) => {
+                let ip = *src.ip();
+                let Ok(packet) = Packet::parse(&buf[..n]) else {
+                    continue;
+                };
+                let rec = heard.entry(ip).or_default();
+                absorb(rec, &packet, ip);
+                let new: Vec<String> = rec
+                    .types
+                    .iter()
+                    .filter(|t| !SERVICE_TYPES.contains(&t.as_str()))
+                    .take(MAX_LEARNED)
+                    .filter(|t| asked.insert((ip, t.to_string())))
+                    .cloned()
+                    .collect();
+                send_queries_to(sock, &new, (ip, port)).await;
+            }
+            Ok(_) => {}
+            Err(_) if !resent => {
+                resent = true;
+                for &ip in targets {
+                    send_queries_to(sock, &questions(ip), (ip, port)).await;
+                    tokio::time::sleep(gap).await;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut out: HashMap<Ipv4Addr, MdnsInfo> = HashMap::new();
+    for rec in heard.into_values() {
+        for (ip, info) in resolve(rec) {
+            let mut known = out.remove(&ip);
+            merge(&mut known, info);
+            out.extend(known.map(|info| (ip, info)));
+        }
+    }
+    out
+}
+
+/// The most service types, beyond `SERVICE_TYPES`, to ask one device about.
+const MAX_LEARNED: usize = 32;
+
 async fn send_queries(sock: &UdpSocket, types: &[String]) {
+    send_queries_to(sock, types, MDNS).await;
+}
+
+async fn send_queries_to(sock: &UdpSocket, types: &[String], to: (Ipv4Addr, u16)) {
     // A few questions per packet keeps us well under typical MTUs.
     for chunk in types.chunks(8) {
         let mut packet = Packet::new_query(0);
@@ -203,7 +301,7 @@ async fn send_queries(sock: &UdpSocket, types: &[String]) {
             ));
         }
         if let Ok(bytes) = packet.build_bytes_vec() {
-            let _ = sock.send_to(&bytes, MDNS).await;
+            udp::send(sock, &bytes, to).await;
         }
     }
 }
@@ -525,6 +623,47 @@ pub fn merge(info: &mut Option<MdnsInfo>, more: MdnsInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device that, asked directly, gives its name and a service of a type
+    /// we don't ask about until it says it has one.
+    #[tokio::test]
+    async fn asks_a_device_directly() {
+        use simple_dns::ResourceRecord;
+        use simple_dns::rdata::PTR;
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = device.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 9000];
+            while let Ok((n, from)) = device.recv_from(&mut buf).await {
+                let query = Packet::parse(&buf[..n]).unwrap();
+                for q in &query.questions {
+                    let name = q.qname.to_string();
+                    let target = match name.as_str() {
+                        "1.0.0.127.in-addr.arpa" => "frigate.local",
+                        META => "_frigate._tcp.local",
+                        "_frigate._tcp.local" => "Porch._frigate._tcp.local",
+                        _ => continue,
+                    };
+                    let mut reply = Packet::new_reply(0);
+                    reply.answers.push(ResourceRecord::new(
+                        Name::new_unchecked(&name),
+                        CLASS::IN,
+                        120,
+                        RData::PTR(PTR(Name::new_unchecked(target))),
+                    ));
+                    let bytes = reply.build_bytes_vec().unwrap();
+                    device.send_to(&bytes, from).await.unwrap();
+                }
+            }
+        });
+        let ip = Ipv4Addr::LOCALHOST;
+        let sock = udp::bind(ip).await.unwrap();
+        let found = query_at(&sock, &[ip], port, Duration::from_millis(400)).await;
+        let info = &found[&ip];
+        assert_eq!(info.hostname.as_deref(), Some("frigate.local"));
+        assert_eq!(info.services["frigate"], "Porch");
+        assert!(info.heard_from);
+    }
 
     #[test]
     fn reverse_names_round_trip() {

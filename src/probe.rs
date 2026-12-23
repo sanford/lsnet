@@ -30,12 +30,22 @@ const SERVICES: &[u16] = &[
     27017, 32400,
 ];
 
-/// How long to wait on the ports of a host that just proved it's awake,
-/// whether by answering near the deadline or by answering something other
-/// than TCP. Handshakes on a LAN take milliseconds.
-pub const AWAKE_WAIT: Duration = Duration::from_millis(250);
+/// How long to wait, at least, on the ports of a host that just proved it's
+/// awake by answering near the deadline. Handshakes on a LAN take
+/// milliseconds.
+const AWAKE_WAIT: Duration = Duration::from_millis(250);
 
-/// Live hosts and which ports they have open: `LIVENESS` on every target,
+/// What a live host's ports said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ports {
+    pub open: Vec<u16>,
+    /// The ones nothing came back from. Most are firewalled, but some
+    /// were open and their answers lost, in the crush of a scan asking every
+    /// address everything at once: see `recheck`.
+    pub silent: Vec<u16>,
+}
+
+/// Live hosts and what their ports said: `LIVENESS` on every target,
 /// then `SERVICES` and `extra` (`--ports`) on each host as soon as it answers. Up to a /22 every
 /// check starts at once; beyond that they start as earlier ones finish.
 /// `checked` counts the liveness checks done, of `liveness_checks(targets)`.
@@ -46,7 +56,7 @@ pub async fn scan(
     wait: Duration,
     checked: &AtomicUsize,
     no_route: &mut HashSet<Ipv4Addr>,
-) -> HashMap<Ipv4Addr, Vec<u16>> {
+) -> HashMap<Ipv4Addr, Ports> {
     let deadline = Instant::now() + wait;
     let mut liveness = targets
         .iter()
@@ -54,7 +64,9 @@ pub async fn scan(
     // Live hosts' service ports go ahead of the addresses still unchecked.
     let mut services: VecDeque<(Ipv4Addr, u16, Duration)> = VecDeque::new();
     let mut set = JoinSet::new();
-    let mut alive: HashMap<Ipv4Addr, Vec<u16>> = HashMap::new();
+    let mut alive: HashMap<Ipv4Addr, Ports> = HashMap::new();
+    // Most addresses have nobody, so this is mostly theirs.
+    let mut silent: Vec<(Ipv4Addr, u16)> = Vec::new();
     loop {
         while set.len() < max_in_flight() {
             if let Some((ip, port, left)) = services.pop_front() {
@@ -79,9 +91,13 @@ pub async fn scan(
             Answer::Refused => false,
             Answer::NoRoute => {
                 no_route.insert(ip);
+                silent.push((ip, port));
                 continue;
             }
-            Answer::Silent => continue,
+            Answer::Silent => {
+                silent.push((ip, port));
+                continue;
+            }
         };
         if !alive.contains_key(&ip) {
             let left = deadline
@@ -91,11 +107,17 @@ pub async fn scan(
         }
         let ports = alive.entry(ip).or_default();
         if open {
-            ports.push(port);
+            ports.open.push(port);
+        }
+    }
+    for (ip, port) in silent {
+        if let Some(ports) = alive.get_mut(&ip) {
+            ports.silent.push(port);
         }
     }
     for ports in alive.values_mut() {
-        ports.sort_unstable();
+        ports.open.sort_unstable();
+        ports.silent.sort_unstable();
     }
     no_route.retain(|ip| !alive.contains_key(ip));
     alive
@@ -106,21 +128,82 @@ pub fn liveness_checks(targets: &[Ipv4Addr]) -> usize {
     targets.len() * LIVENESS.len()
 }
 
-/// Every port on one host found some other way (ARP, ping, mDNS, SSDP), for
-/// devices that ignored the liveness ports or woke up late.
-pub async fn all_ports(ip: Ipv4Addr, extra: &[u16], wait: Duration) -> Vec<u16> {
+/// Every port `scan` checks, for a host found some other way (ARP, ping,
+/// mDNS, SSDP).
+pub fn all_ports(extra: &[u16]) -> Vec<u16> {
+    LIVENESS
+        .iter()
+        .copied()
+        .chain(service_ports(extra))
+        .collect()
+}
+
+/// Check `ports` of a host known to be there again: the ones that were
+/// `silent` when the whole network was asked at once, or `all_ports` of one
+/// that ignored the liveness ports or woke up late.
+///
+/// They're spread out (see `spread`), since asking everything at once is
+/// how answers get lost, or come a second late. `opened` gets each that's
+/// open, as soon as it is, and what it makes of them comes back.
+pub async fn recheck<T, F>(ip: Ipv4Addr, ports: Vec<u16>, opened: impl Fn(u16) -> F) -> Vec<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let mut ports = ports;
+    // The ones with the most to say first, so there's time to hear it.
+    ports.sort_by_key(|p| {
+        LIVENESS
+            .iter()
+            .position(|l| l == p)
+            .unwrap_or(LIVENESS.len())
+    });
+    let over = spread(ports.len());
+    let count = ports.len().max(1) as f64;
+    // Each host has its own moment, too.
+    let offset = f64::from(ip.octets()[3]) / 256.0;
     let mut set = JoinSet::new();
-    for port in LIVENESS.iter().copied().chain(service_ports(extra)) {
-        set.spawn(check(ip, port, wait));
+    for (i, port) in ports.into_iter().enumerate() {
+        let at = over.mul_f64((i as f64 + offset) / count);
+        let then = opened(port);
+        set.spawn(async move {
+            tokio::time::sleep(at).await;
+            match check(ip, port, RECHECK_WAIT).await.2 {
+                Answer::Open => Some(then.await),
+                _ => None,
+            }
+        });
     }
-    let mut open = Vec::new();
+    let mut out = Vec::new();
     while let Some(joined) = set.join_next().await {
-        if let Ok((_, port, Answer::Open)) = joined {
-            open.push(port);
-        }
+        out.extend(joined.ok().flatten());
     }
-    open.sort_unstable();
-    open
+    out
+}
+
+/// How long to take over starting to check `ports` ports of each host: longer
+/// when `--ports` names a lot of them.
+fn spread(ports: usize) -> Duration {
+    Duration::from_millis(700.max(3 * ports as u64))
+}
+
+/// Longer than a handshake takes, for Wi-Fi devices that doze between beacons.
+const RECHECK_WAIT: Duration = Duration::from_millis(500);
+
+/// Connect to a port known to be open. A lost packet costs a second before
+/// the system sends another, so if nothing's come of the first attempt in a
+/// while, a second one races it.
+pub async fn connect_again(ip: Ipv4Addr, port: u16) -> std::io::Result<TcpStream> {
+    const PATIENCE: Duration = Duration::from_millis(300);
+    let first = connect(ip, port);
+    tokio::pin!(first);
+    if let Ok(done) = timeout(PATIENCE, &mut first).await {
+        return done;
+    }
+    tokio::select! {
+        done = &mut first => done,
+        done = connect(ip, port) => done,
+    }
 }
 
 /// `SERVICES`, then whichever of `extra` aren't checked already.
@@ -249,6 +332,19 @@ pub fn raise_fd_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_recheck_finds_what_is_open() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = server.local_addr().unwrap().port();
+        let closed = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap().port()
+        };
+        let ports = vec![closed, open];
+        let found = recheck(Ipv4Addr::LOCALHOST, ports, |port| async move { port }).await;
+        assert_eq!(found, [open]);
+    }
 
     #[test]
     fn ports_takes_ports_and_ranges() {
